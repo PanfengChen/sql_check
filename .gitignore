@@ -1,0 +1,9 @@
+# 本地连接配置（含明文密码），不要提交
+env_vars
+
+# 运行产生的明细日志（含完整 SQL 文本，可能涉及业务数据）
+*_detail_log_*.log
+*.log
+
+# Synology NAS 元数据目录
+@eaDir/

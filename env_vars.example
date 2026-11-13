@@ -1,0 +1,28 @@
+#!/bin/bash
+
+# 你需要提前安装 MySQL 客户端并配置连接到 TiDB 的信息
+HOST="127.0.0.1"
+PORT="4000"
+USER="root"
+PASSWORD=""                 # 建议用环境变量注入，见 README
+
+# 指定输入文件
+INPUT_FILE="rules.list"
+
+####################################################### 劣质SQL变量定义 #######################################################
+sql_text_length=4000                         # 单条SQL长度定义,变量方式
+query_elapsed=300                            # 多表关联超过3张表和耗时定义，单位ms,变量方式
+process_keys=10000000                        # SQL单次处理表keys定义，变量方式
+mem_size=1000000000                          # SQL单次处理表内存使用定义，变量方式
+scan_process_keys=20000                      # 全表扫描或全索引扫描且表扫描keys定义，变量方式
+cartesian_query_elapsed=300                  # 多表笛卡尔积和耗时定义,单位ms
+begin_time="now() - interval 2 day"          # SQL扫描开始时间,default recent 2 days ,e.g. begin_time="'2025-11-10 00:00:00'" 
+end_time="now()"                             # SQL扫描结束时间,e.g. end_time="'2025-11-16 00:00:00'" 
+sql_exclude_keywords=""     # 追加排除关键字，形如 "|ninedata|aaaaaaa"（小写）
+
+####################################################### 对象规范检查变量定义 #######################################################
+name_length=30                          # 表名或字段名长度
+column_count=80                         # 列数量定义
+idx_cnt=5                               # 索引数量
+idx_column_cnt=5                        # 索引列数量
+standard_data_type="'varchar','int','decimal','date','datetime','bigint'"    # 数据类型定义,Not in the list will be scanned out

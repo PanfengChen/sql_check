@@ -1,0 +1,374 @@
+1、拆分为3个脚本，分别实现按照用户(复用集群部署)，数据库(独立集群部署)和集群级别的扫描。
+   a.run-sql-check-user.sh:指定用户和数据库进行扫描，脚本执行需要两个输入参数，用户列表和数据库列表，如sh run-sql-check-user.sh"rq1""db1','db2"，按照rq1用户，db1和db2两个数据库进行扫描，参数为双引号中每项单引号，逗号分隔。
+   b.run-sql-check-total.sh:实现集群级别的扫描，就是之前发的版本。1102c.run-sql-check-all.sh: 自动按照用户和数据库进行轮询，循环扫描并输出。
+2、运行脚本前，需要先修改数据库连接配置和核对相关变量值，配置文件为eny vars.
+
+# 你需要提前安装 MySQL 客户端并配置连接到 TiDB 的信息
+HOST="172.16.201.122"
+PORT="4500"
+USER="root"
+PASSWORD="root"
+
+# 指定输入文件
+INPUT_FILE="rules.list"
+
+####################################################### 劣质SQL变量定义 #######################################################
+sql_text_length=4000                    # 单条SQL长度定义,变量方式
+query_elapsed=300                       # 多表关联超过3张表和耗时定义，单位ms,变量方式
+process_keys=10000000                   # SQL单次处理表keys定义，变量方式
+mem_size=1000000000                     # SQL单次处理表内存使用定义，变量方式
+scan_process_keys=20000                 # 全表扫描或全索引扫描且表扫描keys定义，变量方式
+cartesian_query_elapsed=300             # 多表笛卡尔积和耗时定义,单位ms
+begin_time='now() - interval 8 hour'    # SQL扫描时间范围
+sql_exclude_keywords="|abc|ak"          # default "information_schema|mysql|metrics_schema|performance_schema",exclude keywords of sql 
+
+
+####################################################### 对象规范检查变量定义 #######################################################
+name_length=30
+column_count=80
+idx_cnt=5
+idx_column_cnt=5
+nonstandard_data_type="'varchar','int','decimal','date','datetime','bigint'"
+
+3、危险类并非固定不变
+   a.可以通过对SQL的不断优化，上线前最后的评估分值低于规定阈值就可以使用应用域集中库上线前最后评估仍然属于危险类，则需要申请虚拟机进行独立部署(会额外增加操作系统许可和数据库许可
+   b.等成本费用，对应团队和二级部可能会被扣相应的考核分数)。
+   c.所以尽可能优化，将评估分值降低至阈值内。
+4、阈值变量阈值特殊处理
+   a.当测试环境数量和生产有数量级的差别:如:生产为100万级别，测试环境10万都不到。a.部分变量可以适当降低一些，通过修改env_vars文件配置
+如:
+process_keys=1000000             # 如将1000万修改为100万 #SQL单次处理表keys定义，变量方式
+mem_size=10000000                # 如将1G改为100M# SOL单次处理表内存使用定义，变量方式
+scan_process_keys=10000          # 如将2万改为1万# 全表扫描或全索引扫描且表扫描keys定义，变量方式
+
+
+
+
+
+
+
+# 劣质SQL检索SQL
+========================================================================================================================================================================================================================================================
+1.单条SQL长度大于${sql_text_length}字节 [(length(query) > $sql_text_length]
+----------------------------------------------------------------------------------------------------------------------------------
+SELECT count(distinct digest)
+FROM 
+    (SELECT sample_user,
+         digest,
+         query_sample_text
+    FROM information_schema.cluster_STATEMENTS_SUMMARY
+    WHERE (length(query_sample_text) > $sql_text_length
+            OR query_sample_text LIKE '%len:%')
+            AND sample_user IN ($user_list)
+			AND lower(schema_name)  NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+			AND lower(table_names) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema' 
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+    UNION
+    SELECT sample_user,
+         digest,
+         query_sample_text
+    FROM information_schema.cluster_STATEMENTS_SUMMARY_HISTORY
+    WHERE (length(query_sample_text) > $sql_text_length
+            OR query_sample_text LIKE '%len:%')
+            AND sample_user IN ($user_list)
+			AND lower(schema_name)  NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}'
+			AND lower(table_names) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema' 
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+    UNION
+    SELECT user,
+         digest,
+         query
+    FROM information_schema.cluster_slow_query
+    WHERE user IN ($user_list)
+            AND (length(query) > $sql_text_length
+            OR query LIKE '%len:%')
+			and is_internal=0 
+            AND lower(query) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND time > ${begin_time} and time < ${end_time} 
+    ORDER BY  2) mx; 
+	
+
+
+
+2.SQL单次处理表Keys超过${process_keys} [ (max_processed_keys > $process_keys or max_mem > $mem_size)]
+----------------------------------------------------------------------------------------------------------------------------------
+SELECT count(distinct digest)
+FROM 
+    (SELECT sample_user,
+         digest,
+         exec_count,
+         max_processed_keys,
+         max_mem,
+         query_sample_text
+    FROM information_schema.cluster_statements_summary
+    WHERE sample_user IN ($user_list)
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+            AND lower(schema_name)  NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+        AND (max_processed_keys > $process_keys
+        OR max_mem > $mem_size)
+UNION
+SELECT sample_user,
+         digest,
+         exec_count,
+         max_processed_keys,
+         max_mem,
+         query_sample_text
+FROM information_schema.cluster_statements_summary_history
+WHERE sample_user IN ($user_list)
+        AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+        AND lower(schema_name)  NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+        AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+        AND (max_processed_keys > $process_keys
+        OR max_mem > $mem_size)
+UNION
+SELECT user,
+         digest,
+         1 AS exec_count,
+         process_keys,
+         mem_max,
+         query
+FROM information_schema.cluster_slow_query
+WHERE user IN ($user_list)
+        AND time > ${begin_time} and time < ${end_time} 
+        AND is_internal=0
+        AND lower(query) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+        AND (process_keys > $process_keys
+        OR mem_max > $mem_size)
+ORDER BY  2) mx; 
+
+
+
+
+3.全表扫描或全索引扫描且表记录数超过${scan_process_keys} [max_processed_keys > $scan_process_keys ]
+----------------------------------------------------------------------------------------------------------------------------------
+SELECT count(distinct digest)
+FROM 
+    (SELECT sample_user,
+         schema_name,
+         digest,
+         exec_count,
+         round(avg_latency/1000000,
+         2) tidb_avg_latency_ms,
+         round(avg_kv_time/1000000,
+         2) tidb_avg_kv_time_ms,
+         round(max_mem/1024/1024,2) tidb_max_mem_mb,
+         round(avg_process_time/1000000,
+         2) tikv_avg_process_time_ms,
+         avg_processed_keys tikv_cop_avg_processed_keys,
+         avg_total_keys tikv_cop_avg_total_keys,
+         round(max_disk/1024/1024,2) tidb_max_disk_mb,
+         digest_text
+    FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY
+    WHERE sample_user IN ($user_list)
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+            AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND stmt_type IN ('Select','Update','Delete','Insert')
+            AND max_processed_keys > $scan_process_keys
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND (plan LIKE '%TableFullScan_%'
+            OR plan LIKE '%IndexFullScan_%')
+    UNION
+    SELECT sample_user,
+         schema_name,
+         digest,
+         exec_count,
+         round(avg_latency/1000000,
+         2) tidb_avg_latency_ms,
+         round(avg_kv_time/1000000,
+         2) tidb_avg_kv_time_ms,
+         round(max_mem/1024/1024,2) tidb_max_mem_mb,
+         round(avg_process_time/1000000,
+         2) tikv_avg_process_time_ms,
+         avg_processed_keys tikv_cop_avg_processed_keys,
+         avg_total_keys tikv_cop_avg_total_keys,
+         round(max_disk/1024/1024,2) tidb_max_disk_mb,
+         digest_text
+    FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY_HISTORY
+    WHERE sample_user IN ($user_list)
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND stmt_type IN ('Select','Update','Delete','Insert')
+            AND max_processed_keys > $scan_process_keys
+            AND (plan LIKE '%TableFullScan_%'
+            OR plan LIKE '%IndexFullScan_%')
+    UNION
+    SELECT user,
+         db,
+         digest,
+         1 AS exec_count,
+         round(sum(query_time)*1000/count(*),
+         2) avg_query_time_ms,
+         round(sum(cop_time)*1000/count(*),
+         2) avg_cop_time_ms,
+         round(sum(mem_max)/count(*),
+         2) avg_mem_max,
+         round(sum(process_time)*1000/count(*),
+         2) avg_process_time_ms,
+         round(sum(process_keys)/count(*),
+         2) avg_process_keys,
+         round(sum(Total_keys)/count(*),
+         2) avg_Total_keys,
+         round(sum(disk_max)/count(*),
+         2) avg_disk_max,
+         query
+    FROM INFORMATION_SCHEMA.CLUSTER_SLOW_QUERY
+    WHERE is_internal=0
+            AND time > ${begin_time} and time < ${end_time} 
+            AND user IN ($user_list)
+            AND lower(query) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND process_keys > $scan_process_keys
+            AND (plan LIKE '%TableFullScan%'
+            OR plan LIKE '%IndexFullScan_%')
+    GROUP BY  user,db,digest,query
+    ORDER BY  3 ) mx; 
+
+
+
+
+4.多表关联超过3张表且耗时超过${query_elapsed}毫秒 [round(max_latency/1000000,2)> $query_elapsed]
+----------------------------------------------------------------------------------------------------------------------------------
+SELECT count(distinct digest)
+FROM 
+    (SELECT digest,
+         digest_text,
+         schema_name,
+         table_names,
+         round(query_time,
+         2) AS query_time,
+         count(*) AS execution_count
+    FROM 
+        (SELECT digest,
+         digest_text,
+         schema_name,
+         table_names,
+         round(max_latency/1000000,
+         2) AS query_time
+        FROM information_schema.cluster_statements_summary
+        WHERE lower(sample_user) IN ($user_list)
+                AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+                AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+                AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+                AND regexp_like(table_names, '([^,]+,[^,]+,[^,]+)')
+                AND round(max_latency/1000000,2)> $query_elapsed
+        UNION
+        SELECT digest,
+         digest_text,
+         schema_name,
+         table_names,
+         round(max_latency/1000000,
+         2) AS query_time
+        FROM information_schema.cluster_statements_summary_history
+        WHERE lower(sample_user) IN ($user_list)
+                AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+                AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+                AND regexp_like(table_names, '([^,]+,[^,]+,[^,]+)')
+                AND round(max_latency/1000000,2)> $query_elapsed
+                AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+        UNION
+        SELECT digest,
+         query AS query_text,
+         db,
+         "NULL" AS table_names,
+         query_time*1000 AS query_time
+        FROM information_schema.cluster_slow_query
+        WHERE time > ${begin_time} and time < ${end_time} 
+		        and is_internal=0 
+                AND lower(query) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+                AND (lower(query) REGEXP 'from[[:space:]]+[^(]*,[[:space:]]*[^(]*,[[:space:]]*[^[:space:](]+'
+                OR lower(query) REGEXP '((inner|left|right|full|cross)[[:space:]]+join[[:space:]]+){2,}' )
+                AND lower(query) NOT REGEXP 'from[[:space:]]*\\([^)]*from[^)]*\\)'
+                AND user IN ($user_list)
+                AND query_time*1000 > $query_elapsed ) mx
+        GROUP BY  digest,digest_text,schema_name,table_names,round(query_time,2)
+        ORDER BY  1) mx2; 
+
+
+
+
+
+5.多表笛卡尔积且耗时超过${cartesian_query_elapsed}毫秒 [round(max_latency/1000000,2)> $query_elapsed]
+----------------------------------------------------------------------------------------------------------------------------------
+SELECT count(distinct digest)
+FROM 
+    (SELECT sample_user,
+         schema_name,
+         digest,
+         exec_count,
+         round(avg_latency/1000000,
+         2) tidb_avg_latency_ms,
+         round(avg_kv_time/1000000,
+         2) tidb_avg_kv_time_ms,
+         round(max_mem/1024/1024,2) tidb_max_mem_mb,
+         round(avg_process_time/1000000,
+         2) tikv_avg_process_time_ms,
+         avg_processed_keys tikv_cop_avg_processed_keys,
+         avg_total_keys tikv_cop_avg_total_keys,
+         max_disk/1024/1024 tidb_max_disk_mb,
+		 digest_text 
+    FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY
+    WHERE sample_user IN ($user_list)
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND stmt_type IN ('Select','Update','Delete','Insert')
+            AND round(max_latency/1000000,2) > $cartesian_query_elapsed
+            AND plan LIKE '%CARTESIAN%'
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+    UNION
+    SELECT sample_user,
+         schema_name,
+         digest,
+         exec_count,
+         round(avg_latency/1000000,
+         2) tidb_avg_latency_ms,
+         round(avg_kv_time/1000000,
+         2) tidb_avg_kv_time_ms,
+         round(max_mem/1024/1024,2)  tidb_max_mem_mb,
+         round(avg_process_time/1000000,
+         2) tikv_avg_process_time_ms,
+         avg_processed_keys tikv_cop_avg_processed_keys,
+         avg_total_keys tikv_cop_avg_total_keys,
+         max_disk/1024/1024 tidb_max_disk_mb,
+		 digest_text 
+    FROM INFORMATION_SCHEMA.CLUSTER_STATEMENTS_SUMMARY_HISTORY
+    WHERE sample_user IN ($user_list)
+            AND lower(query_sample_text) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}' 
+            AND lower(schema_name) NOT IN ('information_schema','metrics_schema','performance_schema','mysql','test')
+            AND stmt_type IN ('Select','Update','Delete','Insert')
+            AND round(max_latency/1000000,2) > $cartesian_query_elapsed
+            AND plan LIKE '%CARTESIAN%'
+            AND summary_begin_time > ${begin_time} and summary_begin_time < ${end_time} 
+    UNION
+    SELECT user,
+         db,
+         digest,
+         1 AS exec_count,
+         round(sum(query_time)*1000/count(*),
+         2) avg_query_time_ms,
+         round(sum(cop_time)*1000/count(*),
+         2) avg_cop_time_ms,
+         round(sum(mem_max)/count(*),
+         2) avg_mem_max,
+         round(sum(process_time)*1000/count(*),
+         2) avg_process_time_ms,
+         round(sum(process_keys)/count(*),
+         2) avg_process_keys,
+         round(sum(Total_keys)/count(*),
+         2) avg_Total_keys,
+         round(sum(disk_max)/count(*),
+         2) avg_disk_max,query AS query_text
+    FROM INFORMATION_SCHEMA.CLUSTER_SLOW_QUERY
+    WHERE is_internal=0
+            AND lower(query) NOT REGEXP 'information_schema|mysql|metrics_schema|performance_schema${sql_exclude_keywords}'
+            AND user IN ($user_list)
+            AND query_time*1000 > $cartesian_query_elapsed
+            AND plan LIKE '%CARTESIAN%'
+            AND time > ${begin_time} and time < ${end_time} 
+    GROUP BY  user,db,digest,query
+    ORDER BY  3) mx; 
+	
+	
+	
