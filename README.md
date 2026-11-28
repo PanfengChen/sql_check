@@ -7,6 +7,9 @@
 
 用于回答一个问题：**这个应用的库，能不能合并到共享集群里跑。**
 
+> 工具只给出**扣分与档位**（通过 / 警告 / 严重），不替你下「能不能合并」的结论——
+> 阈值和使用方口径需要结合自身标准判断。
+
 ---
 
 ## 工作原理
@@ -65,7 +68,7 @@ vi env_vars          # 填写 HOST / PORT / USER / PASSWORD
 ### 3. 自检（不连库）
 
 ```bash
-bash run_regress.sh "$PWD"                     # 期望 67/67 PASS
+bash run_regress.sh "$PWD"                     # 期望 80/80 PASS
 bash sql_check.sh total --dry-run | head -40   # 只看 SQL 拼接，不执行
 ```
 
@@ -91,7 +94,8 @@ bash sql_check.sh user "'rq1'" "'db1','db2'"
 | 选项 | 作用 |
 |---|---|
 | `--dry-run` | 只打印将要执行的 SQL，不连库 |
-| `--format json` | 额外输出 JSON 报告（`*_detail_log_<时间戳>.json`） |
+| `--format FORMAT` | 额外输出报告：`json` / `html` / `json,html`（可组合） |
+| `--summary-only` | HTML 只输出汇总，不嵌逐项明细（明细仍完整写进 `.log`） |
 | `--skip LIST` | 跳过检查项，逗号分隔，支持区间：`3` / `3,7` / `3,5-7` |
 | `--legacy-exit-code` | `all` 模式恢复 v1.6 行为：退出码恒为 0 |
 | `--help`, `-h` | 显示帮助 |
@@ -224,8 +228,6 @@ SQL 中可使用 `env_vars` 里的变量（`${db_list}`、`${user_list}` 及各�
   v2.0.1 在真实 TiDB v8.5.7 上用夹具逐条验证了对象规范 10 条 + 劣质SQL 规则 1 + 时间窗口；
   规则 2–5 需要造千万行或调整全局阈值才能稳定复现，本轮未覆盖。
   **「这几条没报出问题」不等于「没问题」**——它们与规则 1 同一批写法，不能假定没有同类缺陷。
-- **`all` 模式不产出 JSON**（`--format json` 只在 `total` / `user` 生效）。
-  `all` 的文本输出完整，诊断信息从文本日志或 `total` 的 JSON 拿。
 - **`total` 模式的 `group_concat` 截断**：用户数很多（约 30 个 32 字符名以上）时，
   拼出的用户/库列表会被 `group_concat_max_len`（默认 1024）截断。最坏情况下截断点
   恰在引号后，SQL 语法合法但**静默漏查**部分用户。用户量大的环境请改用 `all` 模式。
@@ -244,7 +246,7 @@ sql_check/
 ├── sql_check.sh                 # 主脚本（total / all / user 三模式）
 ├── rules.list                   # 规则定义：权重|规则名|SQL（15 条）
 ├── env_vars.template            # 配置模板（复制为 env_vars 后修改）
-├── run_regress.sh               # 回归套件（67 项，打桩 mysql）
+├── run_regress.sh               # 回归套件（80 项，打桩 mysql）
 ├── check_order.sh               # 检查项顺序断言工具
 ├── smoke_test.sh                # 冒烟测试
 ├── TEST_MATRIX.md               # 回归用例说明
@@ -255,6 +257,22 @@ sql_check/
 ---
 
 ## 变更记录
+
+### v2.1.1（HTML 明细内嵌 + 结论措辞）
+
+- **明细默认嵌进 HTML**：命中项下方折叠显示明细表（`<details>`），不用翻日志。
+  明细多行文本用 `<pre>` 原样保留列对齐。
+- **新增 `--summary-only`**：只放汇总，明细仍完整写进 `.log`。用于分享给不需要细节的人。
+- **结论区措辞简化**：`通过` / `警告` / `严重` / `结论不完整`。原先那句
+  「不建议合入共享集群」太长，且越权——是否合并是使用方的判断，工具不该替他们下结论。
+- 回归 75 → **80 项**，新增 R18e/f/g（默认为有明细、开关后无明细、明细必须完整多行）。
+
+### v2.1.0（HTML 报告 + all 模式 JSON）
+
+- 新增 `--format html`：单文件、无 JS、无外链，含三档结论区与逐项表
+- 补上 **all 模式的 JSON**（此前唯一不产 JSON 的模式），形状为 `by_user` / `by_database`
+- `--format json,html` 可组合
+- 回归 67 → 75
 
 ### v2.0.2（`schema_name IS NULL` 假阴性）
 

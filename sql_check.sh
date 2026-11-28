@@ -59,6 +59,7 @@ RESET='\033[0m'
 
 # --- 全局状态 ------------------------------------------------------------------
 DRY_RUN=false
+HTML_SUMMARY_ONLY=false     # --summary-only：HTML 只放汇总，明细留在 .log
 OUTPUT_FORMAT="table"       # table | json | html | json,html
 SKIP_SPEC=""                # --skip 的原始串，如 3,7,9-11
 
@@ -71,6 +72,9 @@ declare -a SKIPPED_LABELS=()
 # status = ok | skip | fail
 declare -a REPORT_ROWS=()
 REPORT_ROW_SEP=$'\x1f'
+
+# HTML 报告用的逐项明细表（exec_sql_table 的输出），仅命中>0 的项
+declare -a DETAIL_CAPTURE=()
 
 # --- 作用域变量（显式绑定）------------------------------------------------------
 # 脚本运行在 set -u 下。total 模式会同时给 user_list / db_list 赋值，但
@@ -110,6 +114,7 @@ MODE (必选其一):
 OPTIONS:
   --dry-run         仅打印将要执行的 SQL，不实际连接数据库
   --format FORMAT   额外输出报告：json / html / json,html（可组合）
+  --summary-only    HTML 只输出汇总（不嵌逐项明细表）；明细仍完整写进 .log
   --skip LIST       跳过检查项，逗号分隔，支持闭区间，如 3 或 3,5-7
                     ⚠ 序号按【各检查类内部】从 1 计，与输出里的「检查项-NN」一致。
                       劣质SQL 与 对象规范 各自从 1 开始，所以 --skip 1 会同时
@@ -123,6 +128,7 @@ EOF
             exit 0
             ;;
         --dry-run)     DRY_RUN=true ;;
+        --summary-only) HTML_SUMMARY_ONLY=true ;;
         --format)
             if [ $# -lt 2 ]; then
                 echo -e "${RED}--format 后面需要参数（table|json）${RESET}" >&2
@@ -569,7 +575,15 @@ run_checks() {
                 format_result_line "$_counter" "$rendered_name" \
                     "$padding_width" "$score" "$result" "$score_result" | tee -a "$log_file"
             fi
-            exec_sql_table "$detail_sql" >> "$log_file" 2>/dev/null
+            # 明细表同时落日志和内存（供 HTML 嵌入），只有命中>0 才有内容，
+            # 避免把空表塞进报告。
+            local _det
+            _det=$(exec_sql_table "$detail_sql")
+            printf '%s\n' "$_det" >> "$log_file"
+            if [ "$result" != "0" ] && [ -n "$_det" ]; then
+                # 分隔符必须用 0x1F —— 明细是 mysql --table 输出，正文全是 '|'
+                DETAIL_CAPTURE+=("${check_type}"$'\x1f'"${_counter}"$'\x1f'"${rendered_name}"$'\x1f'"${_det}")
+            fi
         else
             # 把 mysql 的报错附在规则名后面：failed_rules 从「哪条挂了」
             # 升级成「为什么挂了」，真实库的列名兼容性排查全靠它。
@@ -813,7 +827,7 @@ generate_json() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
   "time_range": "${begin_time} ~ ${end_time}",
@@ -858,7 +872,7 @@ generate_json_all() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "mode": "all",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
@@ -914,11 +928,26 @@ generate_html() {
     abs_total=$(echo "scale=2; if ($total_score < 0) -1 * $total_score else $total_score" 2>/dev/null | bc 2>/dev/null || echo "0")
     verdict=$(score_verdict "$abs_total")
     case "$verdict" in
-        pass)       verdict_text="通过 — 未发现超出阈值的扣分"; verdict_cls="ok" ;;
-        warn)       verdict_text="警告 — 扣分在阈值内，建议优化后再评估"; verdict_cls="warn" ;;
-        fail)       verdict_text="严重 — 扣分超过阈值，不建议合入共享集群"; verdict_cls="bad" ;;
-        *)          verdict_text="结论不完整 — 有规则执行失败，本次结果不能代表库的实际质量"; verdict_cls="bad" ;;
+        pass)       verdict_text="通过"; verdict_cls="ok" ;;
+        warn)       verdict_text="警告"; verdict_cls="warn" ;;
+        fail)       verdict_text="严重"; verdict_cls="bad" ;;
+        *)          verdict_text="结论不完整"; verdict_cls="bad" ;;
     esac
+
+    # 明细映射：key = section|idx -> 明细表文本（exec_sql_table 的原样输出）
+    # bash 4 没有关联数组的嵌套，用两段循环拼 key。
+    declare -A det_map=()
+    local d k
+    for d in "${DETAIL_CAPTURE[@]:-}"; do
+        [ -z "$d" ] && continue
+        # 不能用 read：read 只读第一行，而明细是多行文本（表格会有 N 行）。
+        # 用参数展开按 0x1F 逐个剥离，最后一段自然包含全部换行。
+        _rest="$d"
+        _ds="${_rest%%$'\x1f'*}"; _rest="${_rest#*$'\x1f'}"
+        _di="${_rest%%$'\x1f'*}"; _rest="${_rest#*$'\x1f'}"
+        _dn="${_rest%%$'\x1f'*}"; _dt="${_rest#*$'\x1f'}"
+        det_map["${_ds}|${_di}"]="$_dt"
+    done
 
     # 逐项结果 -> HTML 行。REPORT_ROWS 每行：section|label|idx|name|coeff|result|score|status
     local rows_html="" sec r label idx name coeff result score status
@@ -944,7 +973,16 @@ generate_html() {
         esac
         local label_html=""
         [ -n "$label" ] && label_html="<span class=\"scope\">$(html_escape "$label")</span> "
+        # 明细：默认嵌入（陈攀峰要求「明细放到 HTML 里」），--summary-only 时不嵌
+        local detail_html=""
+        if ! $HTML_SUMMARY_ONLY && [ -n "${det_map["${sec}|${idx}"]:-}" ]; then
+            # 明细是 mysql --table 的纯文本，用 <pre> 原样保留列对齐
+            detail_html="<details class=\"det\"><summary>明细</summary><pre>$(html_escape "${det_map["${sec}|${idx}"]}")</pre></details>"
+        fi
         rows_html+="<tr${row_cls}><td class=\"num\">$(printf '%02d' "$idx" 2>/dev/null || echo "$idx")</td><td>${label_html}$(html_escape "$name")</td><td class=\"num\">${coeff}</td><td class=\"num\">${result}</td><td class=\"num\">${score}</td></tr>"
+        if [ -n "$detail_html" ]; then
+            rows_html+="<tr class=\"detrow\"><td colspan=\"5\">${detail_html}</td></tr>"
+        fi
     done
     [ -n "$cur_sec" ] && rows_html+="</tbody></table></section>"
 
@@ -998,6 +1036,10 @@ tr.fail td{background:var(--bad-bg)}
 ul{margin:6px 0 0;padding-left:20px;font-size:13px}
 ul li{font-family:var(--mono);font-size:12.5px;word-break:break-all}
 .foot{color:var(--muted);font-size:12px;margin-top:24px}
+details.det summary{cursor:pointer;color:#2f6feb;font-size:12px;font-weight:600;padding:2px 0}
+details.det pre{background:#fafbfc;border:1px solid var(--line);border-radius:6px;padding:10px;margin:6px 0 2px;
+overflow-x:auto;font:12px/1.5 var(--mono);white-space:pre}
+tr.detrow td{padding:0 8px 8px}
 </style>
 </head>
 <body><div class="wrap">
@@ -1020,7 +1062,7 @@ ${rows_html}
 $( [ -n "$fail_html" ] && printf '<section><h2>执行失败的规则（结果不完整）</h2><ul>%s</ul></section>' "$fail_html" )
 $( [ -n "$skip_html" ] && printf '<section><h2>已跳过（--skip）</h2><ul>%s</ul></section>' "$skip_html" )
 
-<p class="foot">明细日志：${log_file}<br>
+<p class="foot">明细日志：${log_file}$( $HTML_SUMMARY_ONLY && echo '（--summary-only：逐项明细只在日志，不在本报告）' )<br>
 阈值口径：0 通过 / ≤2.0 警告 / &gt;2.0 严重（与退出码一致）。危险线阈值不在本工具内，需结合使用方评估口径。</p>
 </div></body></html>
 HTMLEOF

@@ -108,6 +108,17 @@ if [[ "$a" == *"information_schema.schemata"* || "$a" == *"information_schema.SC
 fi
 # hits-rules: 规则真的命中。用来走「总分非零」这条分支 —— 现有 62 项用例
 # 全部让规则返回 0，所以那条分支从来没被执行过（见 R16）。
+# --table 明细请求：给一张多行表，使 HTML 明细嵌入有真实内容可断言。
+# 没有这个分支时明细恒为空，R18g（多行断言）会永远测不到东西。
+if [[ "$a" == *"--table"* ]]; then
+    printf '+------+--------+\n'
+    printf '| name | detail |\n'
+    printf '+------+--------+\n'
+    printf '| a    | one    |\n'
+    printf '| b    | two    |\n'
+    printf '+------+--------+\n'
+    exit 0
+fi
 if [ "${FAKE_MYSQL_HITS:-none}" = "rules" ]; then
     case "$*" in
         *"count(distinct digest)"*|*"count(*)"*) echo 1; exit 0 ;;
@@ -641,6 +652,105 @@ else
     else
         fail "R18-html-verdict" "有结论区" "<无>"
     fi
+    # 算术自洽：表格里每行的「命中 × 系数」加总，必须等于该节总分、也等于分数卡。
+    # 这是纯报告内部的检查 —— 前两层对账（JSON↔表格式、HTML↔表格式）读的是
+    # 同一个变量，渲染错时可能一起错而看起来一致；这一层会立刻暴露。
+    # （worker 用真库样例手工验过这个，但手工验过的东西不写进套件就会退化。）
+    arith=$(python3 - "$hf" <<'PYEOF'
+import re,sys
+s=open(sys.argv[1],encoding='utf-8').read()
+# 分数卡：三个 <div class="v"> 依次为 劣质SQL / 对象规范 / 合计
+tiles=[float(x) for x in re.findall(r'<div class="v">([\d.]+)</div>',s)]
+if len(tiles)!=3: print("tiles=%d"%len(tiles)); raise SystemExit
+poor_tile,obj_tile,total_tile=tiles
+errs=[]
+secs=re.findall(r'<section><h2>([^<]*)</h2>(.*?)</section>',s,re.S)
+if len(secs)!=2: errs.append("sections=%d"%len(secs))
+secsum={}
+for title,body in secs:
+    # 每行 5 个 td：序号 / 名称 / 系数 / 命中 / 得分
+    tot=0.0; nrow=0
+    for tr in re.findall(r'<tr[^>]*>(.*?)</tr>',body,re.S):
+        tds=re.findall(r'<td[^>]*>(.*?)</td>',tr,re.S)
+        if len(tds)!=5: continue
+        def num(x):
+            x=re.sub(r'<[^>]+>','',x).strip()
+            try: return float(x)
+            except: return None
+        coeff,hit=num(tds[2]),num(tds[3])
+        nrow+=1
+        if coeff is None or hit is None: continue      # 已跳过/执行失败行，不计
+        tot+=coeff*hit
+    secsum["poor" if "劣质" in title else "obj"]=(tot,nrow)
+if "poor" in secsum:
+    if abs(secsum["poor"][0]-poor_tile)>0.005:
+        errs.append("劣质 表格和=%.2f 卡片=%.2f"%(secsum["poor"][0],poor_tile))
+if "obj" in secsum:
+    if abs(secsum["obj"][0]-obj_tile)>0.005:
+        errs.append("对象 表格和=%.2f 卡片=%.2f"%(secsum["obj"][0],obj_tile))
+if abs(poor_tile+obj_tile-total_tile)>0.005:
+    errs.append("劣质%.2f+对象%.2f≠合计%.2f"%(poor_tile,obj_tile,total_tile))
+# 行数必须非零，否则「和=0=卡片0」是空断言
+rows=sum(v[1] for v in secsum.values())
+if rows==0: errs.append("表格无数据行（空断言）")
+print("OK" if not errs else ";".join(errs))
+PYEOF
+)
+    if [ "$arith" = "OK" ]; then
+        pass "R18-html-arithmetic"
+    else
+        fail "R18-html-arithmetic" "表格行×系数=分数卡" "$arith"
+    fi
+fi
+
+# ---- R18e/R18f: 明细嵌入 与 --summary-only ----
+# 陈攀峰要求：明细默认进 HTML；提供开关时只放汇总、明细留 .log。
+# 必须断言「默认有、开关后没有」两条，只断言其中一条都会被恒定状态蒙混过关。
+rm -f "$TMP"/*.html
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    bash "$TMP/sql_check.sh" user "'u1'" "'d1'" --format html >/dev/null 2>&1
+hd=$(ls -t "$TMP"/*.html 2>/dev/null | head -1)
+if [ -n "$hd" ] && grep -q '<details class="det">' "$hd"; then
+    pass "R18e-html-detail-default"
+else
+    fail "R18e-html-detail-default" "默认含 <details class=\"det\">" "<无>"
+fi
+# 明细内容必须是【完整多行表格】，不能只有第一行。
+# 踩过两次：IFS='|' 会被表格边框截断；read 只读第一行会丢掉其余行。
+# 断言 <pre> 里至少有 5 行（3 条边框 + 表头 + 至少 1 行数据）。
+# 注意：必须在第二次 rm 之前检查，否则文件已被删、读到空即恒红。
+if [ -n "$hd" ]; then
+    dlines=$(python3 - "$hd" <<'PYEOF'
+import re,sys
+s=open(sys.argv[1],encoding='utf-8').read()
+ms=re.findall(r'<details class="det">.*?<pre>(.*?)</pre>',s,re.S)
+if not ms: print(0); raise SystemExit
+# 用 max 而不是 min：有些规则命中后明细仍可能是单行（空结果/单条），
+# 要断言的是「明细能完整渲染多行表格」，只要有一块是多行即证明没有被截断。
+print(max(m.count(chr(10))+1 for m in ms))
+PYEOF
+)
+    if [ "${dlines:-0}" -ge 5 ]; then
+        pass "R18g-detail-multiline(min=$dlines)"
+    else
+        fail "R18g-detail-multiline" ">=5 行" "$dlines" "明细被截断（| 或换行处理错了）"
+    fi
+fi
+
+rm -f "$TMP"/*.html
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    bash "$TMP/sql_check.sh" user "'u1'" "'d1'" --format html --summary-only >/dev/null 2>&1
+hs=$(ls -t "$TMP"/*.html 2>/dev/null | head -1)
+if [ -n "$hs" ] && ! grep -q '<details class="det">' "$hs"; then
+    pass "R18f-summary-only-no-detail"
+else
+    fail "R18f-summary-only-no-detail" "开关后不含明细" "$( [ -z "$hs" ] && echo '<无文件>' || echo '<仍含明细>' )"
+fi
+# 但 --summary-only 下结构仍完整、结论区仍在（不能删过头）
+if [ -n "$hs" ] && grep -q 'class="verdict' "$hs" && grep -q '</html>' "$hs"; then
+    pass "R18f-summary-only-still-valid"
+else
+    fail "R18f-summary-only-still-valid" "结构完整" "<损坏>"
 fi
 
 # ---- R18b: --format html 在 total / user 模式也生效 ----
