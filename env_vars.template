@@ -1,0 +1,24 @@
+#!/bin/bash
+# 测试用 env_vars 模板（与包内 env_vars 同结构，连接信息为打桩值）
+HOST="127.0.0.1"
+PORT="4000"
+USER="root"
+PASSWORD=""
+
+INPUT_FILE="rules.list"
+
+sql_text_length=4000
+query_elapsed=300
+process_keys=10000000
+mem_size=1000000000
+scan_process_keys=20000
+cartesian_query_elapsed=300
+begin_time="now() - interval 2 day"
+end_time="now()"
+sql_exclude_keywords=""
+
+name_length=30
+column_count=80
+idx_cnt=5
+idx_column_cnt=5
+standard_data_type="'varchar','int','decimal','date','datetime','bigint'"

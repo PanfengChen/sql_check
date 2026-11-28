@@ -1,9 +1,9 @@
 # SQL Check — TiDB SQL 质量巡检工具
 
-> Bash + MySQL 客户端 · 开箱即用 · 无需部署
+> Bash + `mysql` 客户端 · 单脚本 · 开箱即用
 
 对 TiDB 集群做一次 SQL 质量体检：扫描历史执行统计与表结构，按规则逐条扣分，
-输出**劣质 SQL** 与**对象规范**两类问题的明细和总分。
+输出**劣质 SQL** 与 **对象规范** 两类问题的明细和总分。
 
 用于回答一个问题：**这个应用的库，能不能合并到共享集群里跑。**
 
@@ -11,7 +11,7 @@
 
 ## 工作原理
 
-全部逻辑是 Bash 脚本 + `mysql` 客户端，直接查询 TiDB 的 `information_schema`，
+全部逻辑是一个 Bash 脚本 + `mysql` 客户端，直接查询 TiDB 的 `information_schema`，
 不采集指标、不装 agent、不写目标库。
 
 | 数据来源 | 用途 |
@@ -24,44 +24,83 @@
 
 ---
 
+## 环境要求
+
+| 依赖 | 说明 |
+|---|---|
+| `bash` ≥ 4.3 | 用了 `local -n`（nameref） |
+| `mysql` 客户端 | Oracle MySQL 8.x 或 MariaDB 10.x 均可 |
+| `bc` | 分数计算（`apt install bc` / `yum install bc`） |
+
+**只支持 TiDB**：规则依赖 `cluster_statements_summary`、`tidb_indexes` 等 TiDB 特有表，
+MySQL 上无法运行。
+
+---
+
 ## 快速开始
 
-### 1. 准备环境
+### 1. 准备
 
 ```bash
-# 需要 mysql 客户端
-mysql --version
-
-# 下载本仓库
 git clone https://github.com/PanfengChen/sql_check.git
 cd sql_check
+
+# 或从发布包解压
+# mkdir -p /opt/sql_check && tar xzf sqlcheck-v2.0.tar.gz -C /opt/sql_check --strip-components=1
 ```
 
 ### 2. 配置连接
 
 ```bash
-cp env_vars.example env_vars
+cp env_vars.template env_vars
 vi env_vars          # 填写 HOST / PORT / USER / PASSWORD
 ```
 
 `env_vars` 已在 `.gitignore` 中，不会被提交。
 
-### 3. 运行
+> **凭据只来自 `env_vars`。** 脚本用 `--password="$PASSWORD"` 连接，
+> 会**强制覆盖** `~/.my.cnf` 里的 `[client] password`——这是有意设计（否则空密码时
+> 会静默用 cnf 的凭据连错实例）。代价是密码在 `ps` 可见：共享主机上跑 cron 时请注意。
+
+### 3. 自检（不连库）
 
 ```bash
-# 按用户 + 库扫描（复用集群部署场景）
-bash run-sql-check-user.sh "'user1','user2'" "'db1','db2'"
-
-# 整个集群扫描（自动取全部用户和库）
-bash run-sql-check-total.sh
-
-# 逐用户、逐库轮询扫描（自动化跑批）
-bash run-sql-check-all.sh
+bash run_regress.sh "$PWD"                     # 期望 67/67 PASS
+bash sql_check.sh total --dry-run | head -40   # 只看 SQL 拼接，不执行
 ```
 
-> 脚本通过 `source $(pwd)/env_vars` 读取配置，**必须在 `env_vars` 所在目录执行**。
+### 4. 运行
 
-### 4. 查看结果
+```bash
+# 全集群：所有用户 + 所有库一次性检查（默认）
+bash sql_check.sh total
+
+# 逐用户、逐库轮询（适合用户/库很多、total 拼接会超长的情况）
+bash sql_check.sh all
+
+# 指定用户 × 指定库（复用/独立部署场景）
+bash sql_check.sh user "'rq1'" "'db1','db2'"
+```
+
+`user` 模式参数格式：**每项用单引号，整体用双引号，逗号分隔**。
+
+脚本通过自身所在目录定位 `env_vars`，可在任意目录调用。
+
+### 5. 常用选项
+
+| 选项 | 作用 |
+|---|---|
+| `--dry-run` | 只打印将要执行的 SQL，不连库 |
+| `--format json` | 额外输出 JSON 报告（`*_detail_log_<时间戳>.json`） |
+| `--skip LIST` | 跳过检查项，逗号分隔，支持区间：`3` / `3,7` / `3,5-7` |
+| `--legacy-exit-code` | `all` 模式恢复 v1.6 行为：退出码恒为 0 |
+| `--help`, `-h` | 显示帮助 |
+
+> **`--skip` 序号按各检查类内部从 1 计**，与输出里的「检查项-NN」一致。
+> 劣质SQL 与 对象规范各自从 1 开始，所以 `--skip 1` 会同时跳过两类的第 1 项（共 2 项），
+> `--skip 10` 只影响对象规范。
+
+### 6. 查看结果
 
 终端彩色输出，同时写入 `*_detail_log_<时间戳>.log`：
 
@@ -81,23 +120,18 @@ bash run-sql-check-all.sh
 
 命中的规则会在日志中附上明细表格（具体是哪些 SQL、哪些表）。
 
----
+### 7. 退出码
 
-## 三个入口脚本
+| 码 | 含义 |
+|---|---|
+| `0` | 通过（无扣分） |
+| `1` | 警告（扣分 ≤ 2.0，**或**有规则执行失败） |
+| `2` | 严重（扣分 > 2.0），或缺少 `mysql` / `bc` 客户端 |
 
-| 脚本 | 扫描范围 | 用户 / 库列表来源 |
-|---|---|---|
-| `run-sql-check-user.sh` | 指定用户 × 指定库 | 命令行参数 |
-| `run-sql-check-total.sh` | 整个集群 | 自动：`mysql.user` + 全部业务 schema |
-| `run-sql-check-all.sh` | 整个集群，逐个用户、逐个库轮询 | 自动：同上，循环执行 |
+「有规则执行失败」时最低返回 `1`，绝不返回 `0`——否则「没查出来」会被当成「没问题」。
 
-三者共用同一份 `env_vars` 和 `rules.list`，区别只在如何确定扫描范围。
-
-`run-sql-check-user.sh` 参数格式需注意：**每项用单引号，整体用双引号，逗号分隔**。
-
-```bash
-bash run-sql-check-user.sh "'rq1'" "'db1','db2'"
-```
+> **`all` 模式的退出码**：v2.0 起默认随分数变化（与 `total` 一致）。
+> 若你的 cron/CI 依赖旧行为（恒 0），加 `--legacy-exit-code`。
 
 ---
 
@@ -142,9 +176,9 @@ bash run-sql-check-user.sh "'rq1'" "'db1','db2'"
 1|规则名|SELECT count(*) FROM ... WHERE ...;
 ```
 
-SQL 中可使用 `env_vars` 里的变量（`$db_list`、`$user_list` 及各阈值变量），
-脚本执行前会用 `eval` 展开。劣质 SQL 类规则应使用 `count(distinct digest)`，
-对象规范类使用 `count(*)`——脚本靠这个区别生成明细查询。
+SQL 中可使用 `env_vars` 里的变量（`${db_list}`、`${user_list}` 及各阈值变量），
+脚本执行前会用安全字符串替换展开（不是 `eval`）。劣质 SQL 类规则应使用
+`count(distinct digest)`，对象规范类使用 `count(*)`——脚本靠这个区别生成明细查询。
 
 ---
 
@@ -165,6 +199,7 @@ SQL 中可使用 `env_vars` 里的变量（`$db_list`、`$user_list` 及各阈�
 | `begin_time` | 统计起点，可写 `"now() - interval 2 day"` 或 `"'2025-11-10 00:00:00'"` |
 | `end_time` | 统计终点，默认 `"now()"` |
 | `sql_exclude_keywords` | 额外排除关键字，小写，形如 `"|ninedata|aaaaaaa"` |
+| `system_db_exclude` | 系统库排除列表，默认已含 `INFORMATION_SCHEMA`/`METRICS_SCHEMA` 等 |
 
 **阈值**：见上方规则表。测试环境数据量比生产小几个数量级时，可适当下调
 `process_keys` / `mem_size` / `scan_process_keys`，否则测试环境永远扫不出问题。
@@ -173,9 +208,11 @@ SQL 中可使用 `env_vars` 里的变量（`$db_list`、`$user_list` 及各阈�
 
 ## 关于分数
 
-工具输出的是**各分组总分**（负数累加）。分值越高代表问题越多。
+工具输出的是**各分组总分**（文本显示为负号 + 扣分幅值）。分值越高代表问题越多。
 
-需要注意：**危险线阈值不在本工具内**。是否超线、能否合并到共享集群、
+> 符号约定：文本总分显示为 `-18.0`，JSON 的 `scores.*` 为**正数幅值** `18.0`。
+
+**危险线阈值不在本工具内**。是否超线、能否合并到共享集群、
 是否需要申请独立部署，属于使用方的评估口径，需结合自身标准判断。
 `docs/original-notes.txt` 里记录了原始的口径说明，可作为参考。
 
@@ -183,11 +220,14 @@ SQL 中可使用 `env_vars` 里的变量（`$db_list`、`$user_list` 及各阈�
 
 ## 已知限制
 
-- **只支持 TiDB**。规则依赖 `cluster_statements_summary`、`cluster_slow_query`、
-  `tidb_indexes` 等 TiDB 特有表，MySQL 上无法运行。
+- **`all` 模式不产出 JSON**（`--format json` 只在 `total` / `user` 生效）。
+  `all` 的文本输出完整，诊断信息从文本日志或 `total` 的 JSON 拿。
+- **`total` 模式的 `group_concat` 截断**：用户数很多（约 30 个 32 字符名以上）时，
+  拼出的用户/库列表会被 `group_concat_max_len`（默认 1024）截断。最坏情况下截断点
+  恰在引号后，SQL 语法合法但**静默漏查**部分用户。用户量大的环境请改用 `all` 模式。
 - **统计窗口内的 SQL 才会被检查**。`begin_time` ~ `end_time` 之外的执行不会出现在结果里，
   低频业务建议放宽窗口。
-- **规则 SQL 用 `eval` 展开变量**，`rules.list` 属于可信输入，不要从外部来源加载。
+- **`--password=` 让密码在 `ps` 可见**（见上文取舍说明）。
 - **`@eaDir/` 是 Synology NAS 的元数据目录**，已从仓库排除。
 
 ---
@@ -197,14 +237,32 @@ SQL 中可使用 `env_vars` 里的变量（`$db_list`、`$user_list` 及各阈�
 ```
 sql_check/
 ├── README.md                    # 本文档
-├── env_vars.example             # 连接配置样例（复制为 env_vars 后修改）
-├── rules.list                   # 规则定义：权重|规则名|SQL
-├── run-sql-check-user.sh        # 指定用户 + 库
-├── run-sql-check-total.sh       # 全集群
-├── run-sql-check-all.sh         # 全集群轮询
+├── sql_check.sh                 # 主脚本（total / all / user 三模式）
+├── rules.list                   # 规则定义：权重|规则名|SQL（15 条）
+├── env_vars.template            # 配置模板（复制为 env_vars 后修改）
+├── run_regress.sh               # 回归套件（67 项，打桩 mysql）
+├── check_order.sh               # 检查项顺序断言工具
+├── smoke_test.sh                # 冒烟测试
+├── TEST_MATRIX.md               # 回归用例说明
 └── docs/
     └── original-notes.txt       # 原始说明文档（含阈值口径背景）
 ```
+
+---
+
+## 变更记录
+
+### v2.0（相对 v1.6）
+
+- 三个入口脚本合并为单脚本 `sql_check.sh`，模式由第一个参数决定（`total` / `all` / `user`），
+  消除三份脚本约 70% 的重复。
+- 修复 all 模式崩溃（`set -u` 下未赋值变量）、管道子 shell 变量丢失、`$?` 检测错位。
+- 用安全字符串替换替代 `eval`，消除命令注入风险。
+- 连接改用 `--password=`：修复空密码时 `-p` 退化为裸 `-p` 吞掉 stdin、导致整库静默漏检。
+- 规则执行失败不再被记 0 分，而是计入 `failed_rules` 并让退出码至少为 1。
+- 新增 `--dry-run`、`--format json`、`--skip`、`--legacy-exit-code`、`--help`。
+- `all` 模式退出码默认随分数变化（旧行为可用 `--legacy-exit-code` 恢复）。
+- 新增 66 项回归套件（打桩 mysql，断言实际下发的 SQL），并扩展至 67 项以覆盖退出码。
 
 ---
 
