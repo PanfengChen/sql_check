@@ -81,9 +81,21 @@ on_exit() {
     fi
 }
 trap on_exit EXIT
+REFRESH_EFFECTIVE=0     # set global 是否真的生效（1=生效）
 if [ "$ORIG_REFRESH" != "unknown" ]; then
     MQR "set global tidb_stmt_summary_refresh_interval=30" >/dev/null 2>&1
-    echo "INFO refresh_interval $ORIG_REFRESH -> 30（trap 恢复）"
+    # 必须回读确认，不能只看命令没报错。两个理由：
+    #   1. 无 SYSTEM_VARIABLES_ADMIN 权限时 set global 静默失败，周期仍是原值
+    #   2. 若实际周期是 1800s 而窗口按 30s 算，nodb 子用例会【静默漏检】——
+    #      比 FAIL 更糟：它会被误读成「夹具没造出 NULL schema」的 SKIP。
+    _eff=$(MQ "select @@global.tidb_stmt_summary_refresh_interval")
+    if [ "${_eff:-}" = "30" ]; then
+        REFRESH_EFFECTIVE=1
+        echo "INFO refresh_interval $ORIG_REFRESH -> 30（已回读确认，trap 恢复）"
+    else
+        echo "WARN refresh_interval 未生效：期望 30，实际 ${_eff:-<读不到>}（需要 SYSTEM_VARIABLES_ADMIN 权限）"
+        echo "WARN 依赖 stmt_summary 时序的用例（A2.poor.R1 / A2.poor.R1.nodb）将 SKIP 而不是给出错误结论"
+    fi
 fi
 MAX_SQL_LEN=$(MQ "select @@global.tidb_stmt_summary_max_sql_length"); MAX_SQL_LEN="${MAX_SQL_LEN:-0}"
 echo "INFO max_sql_length=$MAX_SQL_LEN max_stmt_count=$(MQ 'select @@global.tidb_stmt_summary_max_stmt_count')"
@@ -231,7 +243,9 @@ fi
 echo "=== A2.poor.R1 劣质SQL长度规则 ==="
 P1_HIT=""    # A2.poor.R1 命中数，供 A8 的 ① 复用
 T_EXEC=""
-if [ "${MAX_SQL_LEN:-0}" -lt 4001 ]; then
+if [ "$REFRESH_EFFECTIVE" -ne 1 ]; then
+    skip "A2.poor.R1" "refresh_interval 未能改为 30（需 SYSTEM_VARIABLES_ADMIN）；实际周期下的桶大小与本用例的等待时长不匹配，会给出不可信结论"
+elif [ "${MAX_SQL_LEN:-0}" -lt 4001 ]; then
     skip "A2.poor.R1" "max_sql_length=$MAX_SQL_LEN <4001（>4000 字节 SQL 会被存储截断，规则1恒0，环境限制）"
 else
     # 构造精确 4050 字节 SELECT：用【长字符串字面量】而非注释 ——
@@ -280,7 +294,9 @@ fi
 #   同一行、同一窗口、只差一个谓词，不依赖任何基数或增量。
 # ============================================================================
 echo "=== A2.poor.R1.nodb schema_name NULL 子用例 ==="
-if [ "${MAX_SQL_LEN:-0}" -lt 4001 ]; then
+if [ "$REFRESH_EFFECTIVE" -ne 1 ]; then
+    skip "A2.poor.R1.nodb" "refresh_interval 未能改为 30（需 SYSTEM_VARIABLES_ADMIN）；窗口按错误周期算会静默漏检，不给结论"
+elif [ "${MAX_SQL_LEN:-0}" -lt 4001 ]; then
     skip "A2.poor.R1.nodb" "max_sql_length=$MAX_SQL_LEN <4001，超长 SQL 会被截断"
 else
     # 唯一标记超长 SQL（4050B，字面量，不带表名 → table_names=NULL；不以库连接 → schema_name=NULL）
@@ -311,16 +327,14 @@ else
         if [ "${nul:-0}" -lt 1 ] 2>/dev/null; then
             skip "A2.poor.R1.nodb" "夹具没落成 NULL schema（TAG 行 schema_name 非 NULL 或未刷新），测不了；非 FAIL"
         else
-            # 窄窗口：起点必须回退【一个完整刷新周期】，不能只退 1 秒。
+            # 窄窗口：起点必须回退【当前生效的刷新周期】，不能只退 1 秒，也不能写死。
             # summary_begin_time 是刷新周期的【桶起点】（按 refresh_interval 向下取整），
             # 不是执行时刻：行在 21:32:39 执行 → summary_begin_time=21:32:30。
             # 实测（gw, TiDB v8.5.7, refresh=30s）：
             #   窗口从 T-1s 起算  → begin>21:32:38 排除 21:32:30 → hit=0（假红 FAIL）
             #   窗口从 T-31s 起算 → begin>21:32:08 包含 21:32:30 → hit=1
             # T 落在桶内第几秒是随机的，所以 T-1s 是【概率性】假红，比必现的更难发现。
-            # 用【当前生效】的周期值（本脚本已 set global 到 30），不是脚本开头
-            # 读到的原值 1800 —— 那个是恢复用的，跟此刻的桶大小无关。
-            _period=$(MQ "select @@global.tidb_stmt_summary_refresh_interval")
+            _period="${_eff:-30}"
             case "$_period" in ''|*[!0-9]*) _period=30 ;; esac
             [ "$_period" -lt 1 ] && _period=30
             [ "$_period" -gt 300 ] && _period=30    # 异常值不放大窗口
