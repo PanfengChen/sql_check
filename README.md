@@ -252,6 +252,24 @@ sql_check/
 
 ## 变更记录
 
+### v2.0.1（真实环境测试发现的两处规则缺陷）
+
+在 TiDB v8.5.7 上用夹具逐条验证 v2.0 时发现，两处**规则 SQL 层面的假阳性/假阴性**
+（v1.6 就存在，不是 v2.0 引入）：
+
+- **规则 03「表必须有主键」把 SEQUENCE / VIEW 误判为无主键表**。
+  `information_schema.tables` 里 sequence 与 view 没有 `columns` 行，使
+  `(schema,table) NOT IN (有 PRI 的表)` 恒真 → 每个 sequence 被多扣 1 分。
+  修法：加 `AND table_type='BASE TABLE'`（同时排除 VIEW）。
+- **规则 01「单条SQL长度>4000」对 `table_names IS NULL` 的 SQL 假阴性**。
+  `lower(NULL) NOT REGEXP '...'` 求值为 NULL，`WHERE NULL` 等价 false →
+  纯字面量 SELECT、`SET`/`SHOW`/`CALL` 等无表名语句被静默丢弃。
+  修法：`AND (table_names IS NULL OR lower(table_names) NOT REGEXP '...')`
+  （SUMMARY 与 SUMMARY_HISTORY 两段各一处）。
+
+其余规则已逐条排查：规则 05/07 从 `tables` 取数但被自身条件过滤，不受 sequence 影响；
+01/02/04/08/09 只读 `columns`/`tidb_indexes`，无 impact。
+
 ### v2.0（相对 v1.6）
 
 - 三个入口脚本合并为单脚本 `sql_check.sh`，模式由第一个参数决定（`total` / `all` / `user`），
