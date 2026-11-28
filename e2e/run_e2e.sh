@@ -311,10 +311,21 @@ else
         if [ "${nul:-0}" -lt 1 ] 2>/dev/null; then
             skip "A2.poor.R1.nodb" "夹具没落成 NULL schema（TAG 行 schema_name 非 NULL 或未刷新），测不了；非 FAIL"
         else
-            # 窄窗口：T-1s ~ T+40s。summary_begin_time 是刷新周期的起点（≤ 执行时刻），
-            # 严格 > 比较所以要往前留 1 秒；上限 40s 覆盖 refresh_interval=30 + 抖动。
-            BEG3=$(MQ "select date_format(date_sub('$T_NODB', interval 1 second), '%Y-%m-%d %H:%i:%s')")
-            END3=$(MQ "select date_format(date_add('$T_NODB', interval 40 second), '%Y-%m-%d %H:%i:%s')")
+            # 窄窗口：起点必须回退【一个完整刷新周期】，不能只退 1 秒。
+            # summary_begin_time 是刷新周期的【桶起点】（按 refresh_interval 向下取整），
+            # 不是执行时刻：行在 21:32:39 执行 → summary_begin_time=21:32:30。
+            # 实测（gw, TiDB v8.5.7, refresh=30s）：
+            #   窗口从 T-1s 起算  → begin>21:32:38 排除 21:32:30 → hit=0（假红 FAIL）
+            #   窗口从 T-31s 起算 → begin>21:32:08 包含 21:32:30 → hit=1
+            # T 落在桶内第几秒是随机的，所以 T-1s 是【概率性】假红，比必现的更难发现。
+            # 用【当前生效】的周期值（本脚本已 set global 到 30），不是脚本开头
+            # 读到的原值 1800 —— 那个是恢复用的，跟此刻的桶大小无关。
+            _period=$(MQ "select @@global.tidb_stmt_summary_refresh_interval")
+            case "$_period" in ''|*[!0-9]*) _period=30 ;; esac
+            [ "$_period" -lt 1 ] && _period=30
+            [ "$_period" -gt 300 ] && _period=30    # 异常值不放大窗口
+            BEG3=$(MQ "select date_format(date_sub('$T_NODB', interval $((_period + 1)) second), '%Y-%m-%d %H:%i:%s')")
+            END3=$(MQ "select date_format(date_add('$T_NODB', interval $((_period + 10)) second), '%Y-%m-%d %H:%i:%s')")
             # 规则 1 的 SQL 从被测包现取 —— 断言的是「实际下发的 SQL」，不是脚本里另写一份
             # （另写一份的话 rules.list 改了脚本不会跟着红，断言就失去意义）。
             # 注意：不能 awk -F'|' 取 $3 —— 规则 SQL 正文自带 `|`（正则交替），会被截断成

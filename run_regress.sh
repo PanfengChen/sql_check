@@ -608,6 +608,112 @@ o2=$(PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
 [ "$rc2" -eq 0 ] && pass "R17b-legacy-exit-code-returns-zero" \
     || fail "R17b-legacy-exit-code-returns-zero" "--legacy-exit-code 应返回 0，实际 $rc2"
 
+# ---- R18: --format html 产出可解析的单文件 ----
+# 断言三条：文件生成、无未替换占位符（$var / ${var}）、HTML 结构闭合。
+# 第三条是关键：heredoc 里若有语法错误（少个引号/未闭合标签），
+# 文件照样生成、大小也正常，但浏览器里是坏的 —— 只能靠结构断言抓。
+rm -f "$TMP"/*.html
+o=$(PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    FAKE_USERS=u1,u2 FAKE_DBS=d1,d2 bash "$TMP/sql_check.sh" all --format html 2>&1)
+hf=$(ls -t "$TMP"/*.html 2>/dev/null | head -1)
+if [ -z "$hf" ] || [ ! -f "$hf" ]; then
+    fail "R18-html-generated" "生成 .html" "<未找到>"
+else
+    pass "R18-html-generated"
+    # 未替换的 shell 占位符：$var / ${var}
+    resid=$(grep -cE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' "$hf" 2>/dev/null || true)
+    if [ "${resid:-0}" -eq 0 ]; then
+        pass "R18-html-no-residue"
+    else
+        fail "R18-html-no-residue" "0" "$resid" "$(grep -oE '\$\{?[A-Za-z_][A-Za-z0-9_]*\}?' "$hf" | head -3 | tr '\n' ' ')"
+    fi
+    # 结构闭合：doctype / table 开闭数量 / </html>
+    dt=$(grep -c '<!doctype html>' "$hf" || true)
+    tb_o=$(grep -o '<table>' "$hf" | wc -l); tb_c=$(grep -o '</table>' "$hf" | wc -l)
+    if [ "$dt" -ge 1 ] && [ "$tb_o" -eq "$tb_c" ] && grep -q '</html>' "$hf"; then
+        pass "R18-html-structure(table=$tb_o)"
+    else
+        fail "R18-html-structure" "结构闭合" "doctype=$dt table=$tb_o/$tb_c"
+    fi
+    # 结论区必须存在 —— 这是 HTML 报告相对文本输出的核心增量
+    if grep -q 'class="verdict' "$hf"; then
+        pass "R18-html-verdict"
+    else
+        fail "R18-html-verdict" "有结论区" "<无>"
+    fi
+fi
+
+# ---- R18b: --format html 在 total / user 模式也生效 ----
+# 注意：两次运行之间不能删 h1 指向的文件再判断它的存在性 —— 那会把
+# 「文件生成成功」误判成「未生成」。要在各自运行后立刻定格布尔值。
+rm -f "$TMP"/*.html
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    bash "$TMP/sql_check.sh" total --format html >/dev/null 2>&1
+ok_total=0; [ -n "$(ls -t "$TMP"/*.html 2>/dev/null | head -1)" ] && ok_total=1
+rm -f "$TMP"/*.html
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    bash "$TMP/sql_check.sh" user "'u1'" "'d1'" --format html >/dev/null 2>&1
+ok_user=0; [ -n "$(ls -t "$TMP"/*.html 2>/dev/null | head -1)" ] && ok_user=1
+if [ "$ok_total" -eq 1 ] && [ "$ok_user" -eq 1 ]; then
+    pass "R18b-html-total-user"
+else
+    fail "R18b-html-total-user" "total+user 均产 HTML" "total=$ok_total user=$ok_user"
+fi
+
+# ---- R18c: 非法 --format 必须 exit 1 ----
+bad=0
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" bash "$TMP/sql_check.sh" total --format xml >/dev/null 2>&1 || bad=$?
+if [ "$bad" -eq 1 ]; then
+    pass "R18c-bad-format-rejected"
+else
+    fail "R18c-bad-format-rejected" "exit 1" "exit=$bad"
+fi
+
+# ---- R18d: json,html 组合两个都产出 ----
+rm -f "$TMP"/*.html "$TMP"/*.json
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    FAKE_USERS=u1 FAKE_DBS=d1 bash "$TMP/sql_check.sh" all --format json,html >/dev/null 2>&1
+hn=$(ls -t "$TMP"/*.html 2>/dev/null | wc -l); jn=$(ls -t "$TMP"/*.json 2>/dev/null | wc -l)
+if [ "$hn" -ge 1 ] && [ "$jn" -ge 1 ]; then
+    pass "R18d-json-html-combo"
+else
+    fail "R18d-json-html-combo" "html>=1 且 json>=1" "html=$hn json=$jn"
+fi
+
+# ---- R19: all 模式必须产 JSON（v2.1.0 新增；此前只有 total/user 有）----
+rm -f "$TMP"/*.json
+PATH="$BIN:$PATH" FAKE_SQL_LOG="$LOGD/sql.log" FAKE_MYSQL_HITS=rules \
+    FAKE_USERS=u1,u2 FAKE_DBS=d1,d2 bash "$TMP/sql_check.sh" all --format json >/dev/null 2>&1
+jf=$(ls -t "$TMP"/*.json 2>/dev/null | head -1)
+if [ -z "$jf" ] || [ ! -f "$jf" ]; then
+    fail "R19-all-json-generated" "all 产出 JSON" "<未找到>"
+else
+    chk=$(python3 - "$jf" <<'PYEOF'
+import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+except Exception as e:
+    print("parse-fail:%s" % e); raise SystemExit
+errs=[]
+if d.get("mode") != "all": errs.append("mode=%r" % d.get("mode"))
+for k in ("by_user","by_database"):
+    v=d.get(k)
+    if not isinstance(v,list): errs.append("%s 非数组" % k)
+    elif not v: errs.append("%s 为空" % k)
+    else:
+        for e in v:
+            if not isinstance(e,dict) or "name" not in e or "score" not in e:
+                errs.append("%s 元素缺字段" % k); break
+print("OK" if not errs else ";".join(errs))
+PYEOF
+)
+    if [ "$chk" = "OK" ]; then
+        pass "R19-all-json-shape"
+    else
+        fail "R19-all-json-shape" "OK" "$chk"
+    fi
+fi
+
 echo "---"
 [ $FAIL -eq 0 ] && { echo "=== 全部通过 ==="; exit 0; }
 echo "=== 有失败 ==="; exit 1

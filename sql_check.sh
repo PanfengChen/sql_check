@@ -59,12 +59,18 @@ RESET='\033[0m'
 
 # --- 全局状态 ------------------------------------------------------------------
 DRY_RUN=false
-OUTPUT_FORMAT="table"       # table | json
+OUTPUT_FORMAT="table"       # table | json | html | json,html
 SKIP_SPEC=""                # --skip 的原始串，如 3,7,9-11
 
 # 被跳过的规则：(section):(序号)，如 poor_sql:3 / object:7
 declare -a SKIPPED_RULES=()
 declare -a SKIPPED_LABELS=()
+
+# --- HTML 报告用的逐项结果 ------------------------------------------------------
+# 每行一个 0x1F 分隔的记录：section|label|idx|name|coeff|result|score|status
+# status = ok | skip | fail
+declare -a REPORT_ROWS=()
+REPORT_ROW_SEP=$'\x1f'
 
 # --- 作用域变量（显式绑定）------------------------------------------------------
 # 脚本运行在 set -u 下。total 模式会同时给 user_list / db_list 赋值，但
@@ -103,7 +109,7 @@ MODE (必选其一):
 
 OPTIONS:
   --dry-run         仅打印将要执行的 SQL，不实际连接数据库
-  --format json     额外输出 JSON 格式报告 (report.json)
+  --format FORMAT   额外输出报告：json / html / json,html（可组合）
   --skip LIST       跳过检查项，逗号分隔，支持闭区间，如 3 或 3,5-7
                     ⚠ 序号按【各检查类内部】从 1 计，与输出里的「检查项-NN」一致。
                       劣质SQL 与 对象规范 各自从 1 开始，所以 --skip 1 会同时
@@ -142,8 +148,8 @@ EOF
 done
 
 case "$OUTPUT_FORMAT" in
-    table|json) ;;
-    *) echo -e "${RED}--format 只支持 table 或 json，收到: $OUTPUT_FORMAT${RESET}" >&2; exit 1 ;;
+    table|json|html|json,html|html,json) ;;
+    *) echo -e "${RED}--format 只支持 table / json / html / json,html，收到: $OUTPUT_FORMAT${RESET}" >&2; exit 1 ;;
 esac
 
 if [ "$MODE" = "user" ]; then
@@ -505,6 +511,7 @@ run_checks() {
         if [ "$rule_meta" = "1" ]; then
             local pad_sk
             pad_sk=$(calc_padding "$(substitute_vars "$name")" 90)
+            REPORT_ROWS+=("${check_type}|${compact_label}|${_counter}|$(substitute_vars "$name")|${score}|-|-|skip")
             if [ -n "$compact_label" ]; then
                 printf "%-20s 检查项-%02d：%s%*s  已跳过 (--skip)\n" \
                     "$compact_label" "$_counter" "$(substitute_vars "$name")" "$pad_sk" "" | tee -a "$log_file"
@@ -554,6 +561,7 @@ run_checks() {
         padding_width=$(calc_padding "$rendered_name" 90)
 
         if [ "$mysql_rc" -eq 0 ]; then
+            REPORT_ROWS+=("${check_type}|${compact_label}|${_counter}|${rendered_name}|${score}|${result}|${score_result}|ok")
             if [ -n "$compact_label" ]; then
                 format_result_line_compact "$compact_label" "$_counter" "$rendered_name" \
                     "$padding_width" "$score" "$result" "$score_result" | tee -a "$log_file"
@@ -570,6 +578,7 @@ run_checks() {
             else
                 FAILED_RULES+=("${check_type}:${_counter}:${rendered_name}")
             fi
+            REPORT_ROWS+=("${check_type}|${compact_label}|${_counter}|${rendered_name}|${score}|执行失败|-|fail")
             if [ -n "$compact_label" ]; then
                 printf "%-20s 检查项-%02d：%s%*s 执行失败 (rc=%s)\n" \
                     "$compact_label" "$_counter" "$rendered_name" "$padding_width" "" "$mysql_rc" | tee -a "$log_file"
@@ -641,7 +650,12 @@ run_mode_user() {
     echo -e "${GREEN}明细日志: $log_file${RESET}"
     printf "\n\n"
 
-    [ "$OUTPUT_FORMAT" = "json" ] && generate_json "$poor_score" "$obj_score" "$log_file"
+    case "$OUTPUT_FORMAT" in
+        *json*) generate_json "$poor_score" "$obj_score" "$log_file" ;;
+    esac
+    case "$OUTPUT_FORMAT" in
+        *html*) generate_html "user" "$poor_score" "$obj_score" "$log_file" ;;
+    esac
 
     FINAL_POOR_SCORE=$poor_score
     FINAL_OBJ_SCORE=$obj_score
@@ -679,7 +693,12 @@ run_mode_total() {
     echo -e "${GREEN}明细日志: $log_file${RESET}"
     printf "\n\n"
 
-    [ "$OUTPUT_FORMAT" = "json" ] && generate_json "$poor_score" "$obj_score" "$log_file"
+    case "$OUTPUT_FORMAT" in
+        *json*) generate_json "$poor_score" "$obj_score" "$log_file" ;;
+    esac
+    case "$OUTPUT_FORMAT" in
+        *html*) generate_html "total" "$poor_score" "$obj_score" "$log_file" ;;
+    esac
 
     FINAL_POOR_SCORE=$poor_score
     FINAL_OBJ_SCORE=$obj_score
@@ -742,7 +761,12 @@ run_mode_all() {
     printf "\n\n"
 
     # v2.0.3：all 模式补 JSON（此前三种模式里唯一不产 JSON 的，恰好最适合挂 cron）
-    [ "$OUTPUT_FORMAT" = "json" ] && generate_json_all "${ALL_POOR_SCORE:-0}" "${ALL_OBJ_SCORE:-0}" "$log_file"
+    case "$OUTPUT_FORMAT" in
+        *json*) generate_json_all "${ALL_POOR_SCORE:-0}" "${ALL_OBJ_SCORE:-0}" "$log_file" ;;
+    esac
+    case "$OUTPUT_FORMAT" in
+        *html*) generate_html "all" "${ALL_POOR_SCORE:-0}" "${ALL_OBJ_SCORE:-0}" "$log_file" ;;
+    esac
 
     # all 模式原先每用户/库独立计分、退出码恒 0，导致「查出 50 条和 0 条返回码一样」。
     # 默认改为累加，让退出码反映实际情况；--legacy-exit-code 可恢复 v1.6 行为。
@@ -789,7 +813,7 @@ generate_json() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
   "time_range": "${begin_time} ~ ${end_time}",
@@ -834,7 +858,7 @@ generate_json_all() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "mode": "all",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
@@ -852,6 +876,155 @@ generate_json_all() {
 }
 JSONEOF
     echo -e "${GREEN}JSON 报告: $json_file${RESET}" | tee -a "$log_file"
+}
+
+# --- HTML 报告 -----------------------------------------------------------------
+# 生成单文件 HTML：自包含 CSS，无外链、无 JS 依赖，可直接当附件转发。
+# 明细用 <details> 折叠，不单独存文件 —— 用户要求「太大可拆」，但拆成多文件
+# 就需要打包/相对路径管理，运维机上反而更脆。用折叠 + CSS 控制，单文件即可。
+html_escape() {
+    local s="$1"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    s="${s//\"/&quot;}"
+    printf '%s' "$s"
+}
+
+# 档位判定：与退出码同口径（0 通过 / 1 警告 <=2.0 / 2 严重 >2.0）
+score_verdict() {
+    local abs_score="$1"
+    if [ "${#FAILED_RULES[@]}" -gt 0 ]; then
+        printf 'incomplete'; return
+    fi
+    if [ "$(echo "$abs_score == 0" | bc 2>/dev/null)" = "1" ]; then
+        printf 'pass'
+    elif [ "$(echo "$abs_score <= 2.0" | bc 2>/dev/null)" = "1" ]; then
+        printf 'warn'
+    else
+        printf 'fail'
+    fi
+}
+
+generate_html() {
+    local mode="$1" poor_score="$2" obj_score="$3" log_file="$4"
+    local html_file="${log_file%.log}.html"
+    local total_score abs_total verdict verdict_text verdict_cls
+    total_score=$(echo "scale=2; $poor_score + $obj_score" 2>/dev/null | bc 2>/dev/null || echo "0")
+    abs_total=$(echo "scale=2; if ($total_score < 0) -1 * $total_score else $total_score" 2>/dev/null | bc 2>/dev/null || echo "0")
+    verdict=$(score_verdict "$abs_total")
+    case "$verdict" in
+        pass)       verdict_text="通过 — 未发现超出阈值的扣分"; verdict_cls="ok" ;;
+        warn)       verdict_text="警告 — 扣分在阈值内，建议优化后再评估"; verdict_cls="warn" ;;
+        fail)       verdict_text="严重 — 扣分超过阈值，不建议合入共享集群"; verdict_cls="bad" ;;
+        *)          verdict_text="结论不完整 — 有规则执行失败，本次结果不能代表库的实际质量"; verdict_cls="bad" ;;
+    esac
+
+    # 逐项结果 -> HTML 行。REPORT_ROWS 每行：section|label|idx|name|coeff|result|score|status
+    local rows_html="" sec r label idx name coeff result score status
+    local cur_sec=""
+    for r in "${REPORT_ROWS[@]:-}"; do
+        [ -z "$r" ] && continue
+        IFS='|' read -r sec label idx name coeff result score status <<< "$r"
+        # 节标题只在 section 变化时插入
+        if [ "$sec" != "$cur_sec" ]; then
+            case "$sec" in
+                poor_sql) local title="劣质 SQL 检查" ;;
+                object)   local title="对象规范检查" ;;
+                *)        local title="$sec" ;;
+            esac
+            [ -n "$cur_sec" ] && rows_html+="</tbody></table></section>"
+            rows_html+="<section><h2>${title}</h2><table><thead><tr><th>#</th><th>检查项</th><th>系数</th><th>命中</th><th>得分</th></tr></thead><tbody>"
+            cur_sec="$sec"
+        fi
+        local row_cls=""
+        case "$status" in
+            skip) row_cls=" class=\"skip\"" ;;
+            fail) row_cls=" class=\"fail\"" ;;
+        esac
+        local label_html=""
+        [ -n "$label" ] && label_html="<span class=\"scope\">$(html_escape "$label")</span> "
+        rows_html+="<tr${row_cls}><td class=\"num\">$(printf '%02d' "$idx" 2>/dev/null || echo "$idx")</td><td>${label_html}$(html_escape "$name")</td><td class=\"num\">${coeff}</td><td class=\"num\">${result}</td><td class=\"num\">${score}</td></tr>"
+    done
+    [ -n "$cur_sec" ] && rows_html+="</tbody></table></section>"
+
+    # 失败与跳过清单
+    local fail_html="" skip_html="" f item
+    for f in "${FAILED_RULES[@]:-}"; do
+        [ -z "$f" ] && continue
+        fail_html+="<li>$(html_escape "$f")</li>"
+    done
+    for f in "${SKIPPED_LABELS[@]:-}"; do
+        [ -z "$f" ] && continue
+        skip_html+="<li>$(html_escape "$f")</li>"
+    done
+
+    cat > "$html_file" <<HTMLEOF
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SQL Check 报告 — ${HOST}:${PORT}</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#151a21;--muted:#5d6875;--line:#e4e8ee;
+--ok:#0d7a4d;--ok-bg:#e7f6ee;--warn:#9a5800;--warn-bg:#fff4e3;--bad:#a32525;--bad-bg:#fdecec;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;padding:32px 20px 64px;background:var(--bg);color:var(--ink);
+font:14.5px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1000px;margin:0 auto}
+h1{font-size:24px;margin:0 0 4px;letter-spacing:-.02em}
+.sub{color:var(--muted);margin:0 0 20px;font-size:13px}
+.verdict{border-radius:12px;padding:16px 20px;margin:0 0 20px;border:1px solid}
+.verdict.ok{background:var(--ok-bg);border-color:#bfe3d0;color:var(--ok)}
+.verdict.warn{background:var(--warn-bg);border-color:#f0d9b0;color:var(--warn)}
+.verdict.bad{background:var(--bad-bg);border-color:#efc6c6;color:var(--bad)}
+.verdict .big{font-size:17px;font-weight:700;margin-bottom:4px}
+.verdict .num{font-family:var(--mono);font-size:26px;font-weight:700}
+.scores{display:flex;gap:12px;flex-wrap:wrap;margin:0 0 24px}
+.tile{flex:1 1 180px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.tile .k{color:var(--muted);font-size:12px;margin-bottom:4px}
+.tile .v{font-family:var(--mono);font-size:22px;font-weight:600}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 18px 14px;margin:0 0 16px}
+h2{font-size:15px;margin:14px 0 8px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{padding:7px 8px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+td.num{font-family:var(--mono);text-align:right;white-space:nowrap}
+tr.skip td{color:var(--muted);background:#fafbfc}
+tr.fail td{background:var(--bad-bg)}
+.scope{color:var(--muted);font-family:var(--mono);font-size:12px}
+ul{margin:6px 0 0;padding-left:20px;font-size:13px}
+ul li{font-family:var(--mono);font-size:12.5px;word-break:break-all}
+.foot{color:var(--muted);font-size:12px;margin-top:24px}
+</style>
+</head>
+<body><div class="wrap">
+<h1>SQL Check 报告</h1>
+<p class="sub">模式 ${mode} · 目标 ${HOST}:${PORT} · 扫描窗口 ${begin_time} ~ ${end_time} · $(date '+%Y-%m-%d %H:%M:%S')</p>
+
+<div class="verdict ${verdict_cls}">
+<div class="big">${verdict_text}</div>
+<div>总扣分 <span class="num">${abs_total}</span> &nbsp;（劣质 SQL ${poor_score} + 对象规范 ${obj_score}）</div>
+</div>
+
+<div class="scores">
+<div class="tile"><div class="k">劣质 SQL 扣分</div><div class="v">${poor_score}</div></div>
+<div class="tile"><div class="k">对象规范扣分</div><div class="v">${obj_score}</div></div>
+<div class="tile"><div class="k">合计</div><div class="v">${total_score}</div></div>
+</div>
+
+${rows_html}
+
+$( [ -n "$fail_html" ] && printf '<section><h2>执行失败的规则（结果不完整）</h2><ul>%s</ul></section>' "$fail_html" )
+$( [ -n "$skip_html" ] && printf '<section><h2>已跳过（--skip）</h2><ul>%s</ul></section>' "$skip_html" )
+
+<p class="foot">明细日志：${log_file}<br>
+阈值口径：0 通过 / ≤2.0 警告 / &gt;2.0 严重（与退出码一致）。危险线阈值不在本工具内，需结合使用方评估口径。</p>
+</div></body></html>
+HTMLEOF
+    echo -e "${GREEN}HTML 报告: $html_file${RESET}" | tee -a "$log_file"
 }
 
 # --- 退出码计算 ----------------------------------------------------------------
