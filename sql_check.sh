@@ -700,7 +700,8 @@ run_mode_all() {
     parse_rules_into_array poor_rules "poor_sql"
     parse_rules_into_array object_rules "object"
 
-    # ===== 劣质SQL检查：逐用户 =====
+    # 分组明细，供 generate_json_all 输出（all 是多用户/多库结果，形状与 total/user 不同）
+    ALL_USER_NAMES=(); ALL_USER_SCORES=(); ALL_DB_NAMES=(); ALL_DB_SCORES=()
     echo -e "${RED}=========================================================================== 劣质SQL检查 ===========================================================================${RESET}" | tee -a "$log_file"
     printf "${GREEN}%-20s${RESET}: ${GREEN}%s${RESET}\n" "Scan Time Range" "[${begin_time}] ~ [${end_time}]" | tee -a "$log_file"
     printf "${GREEN}%-20s${RESET}: ${GREEN}%s${RESET}\n" "SQL Exclude Keywords" "${sql_exclude_keywords}" | tee -a "$log_file"
@@ -715,6 +716,7 @@ run_mode_all() {
             # compact 模式：跳过节头，用用户名作为每行的前置标签
             run_checks "$user_list" "poor_sql" "$log_file" "" poor_rules counter score_sum "$user_line"
             ALL_POOR_SCORE=$(echo "scale=2; ${ALL_POOR_SCORE:-0} + $score_sum" | bc)
+            ALL_USER_NAMES+=("$user_line"); ALL_USER_SCORES+=("$score_sum")
         done < <(mysql -h "$HOST" -P "$PORT" -u "$USER" --password="$PASSWORD" -N \
             -e "select user from mysql.user;" 2>/dev/null)
     fi
@@ -730,6 +732,7 @@ run_mode_all() {
             local db_list="'$db_line'"
             run_checks "$db_list" "object" "$log_file" "" object_rules counter score_sum "$db_line"
             ALL_OBJ_SCORE=$(echo "scale=2; ${ALL_OBJ_SCORE:-0} + $score_sum" | bc)
+            ALL_DB_NAMES+=("$db_line"); ALL_DB_SCORES+=("$score_sum")
         done < <(mysql -h "$HOST" -P "$PORT" -u "$USER" --password="$PASSWORD" -N \
             -e "select SCHEMA_NAME from information_schema.SCHEMATA where SCHEMA_NAME not in (${SYSTEM_DB_EXCLUDE});" 2>/dev/null)
     fi
@@ -737,6 +740,9 @@ run_mode_all() {
     echo "" | tee -a "$log_file"
     echo -e "${GREEN}明细日志: $log_file${RESET}"
     printf "\n\n"
+
+    # v2.0.3：all 模式补 JSON（此前三种模式里唯一不产 JSON 的，恰好最适合挂 cron）
+    [ "$OUTPUT_FORMAT" = "json" ] && generate_json_all "${ALL_POOR_SCORE:-0}" "${ALL_OBJ_SCORE:-0}" "$log_file"
 
     # all 模式原先每用户/库独立计分、退出码恒 0，导致「查出 50 条和 0 条返回码一样」。
     # 默认改为累加，让退出码反映实际情况；--legacy-exit-code 可恢复 v1.6 行为。
@@ -783,7 +789,7 @@ generate_json() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
   "time_range": "${begin_time} ~ ${end_time}",
@@ -792,6 +798,54 @@ generate_json() {
     "object_check": $(printf "%.2f" "$obj_score"),
     "total": $(printf "%.2f" "$total_score")
   },
+  "detail_log": "$log_file",
+  "failed_rules": $(json_string_array FAILED_RULES),
+  "skipped_rules": $(json_string_array SKIPPED_LABELS)
+}
+JSONEOF
+    echo -e "${GREEN}JSON 报告: $json_file${RESET}" | tee -a "$log_file"
+}
+
+generate_json_all() {
+    local poor_score="$1" obj_score="$2" log_file="$3"
+    local json_file="${log_file%.log}.json"
+    local total_score
+    total_score=$(echo "scale=2; $poor_score + $obj_score" 2>/dev/null | bc 2>/dev/null || echo "0")
+
+    # all 模式是多用户/多库分组结果，形状与 total/user 不同：每个用户/库一个对象。
+    # 这是产品决策（分组 vs 汇总），单列 by_user / by_databases 两个数组而不是拍平。
+    _json_group_array() {
+        local -n _names=$1 _scores=$2
+        local first=true i esc n
+        printf '['
+        if [ "${#_names[@]}" -eq 0 ]; then printf ']'; return; fi
+        for i in "${!_names[@]}"; do
+            n="${_names[$i]}"
+            # 转义与 json_string_array 同口径
+            esc="${n//\\/\\\\}"; esc="${esc//\"/\\\"}"
+            esc="${esc//$'\t'/ }"; esc="${esc//$'\n'/ }"
+            $first || printf ','
+            first=false
+            printf '{"name":"%s","score":%s}' "$esc" "$(printf '%.2f' "${_scores[$i]:-0}")"
+        done
+        printf ']'
+    }
+
+    cat > "$json_file" <<JSONEOF
+{
+  "tool": "sql_check",
+  "version": "2.0.3",
+  "mode": "all",
+  "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
+  "target_host": "${HOST}:${PORT}",
+  "time_range": "${begin_time} ~ ${end_time}",
+  "scores": {
+    "poor_sql": $(printf "%.2f" "$poor_score"),
+    "object_check": $(printf "%.2f" "$obj_score"),
+    "total": $(printf "%.2f" "$total_score")
+  },
+  "by_user": $( _json_group_array ALL_USER_NAMES ALL_USER_SCORES ),
+  "by_database": $( _json_group_array ALL_DB_NAMES ALL_DB_SCORES ),
   "detail_log": "$log_file",
   "failed_rules": $(json_string_array FAILED_RULES),
   "skipped_rules": $(json_string_array SKIPPED_LABELS)

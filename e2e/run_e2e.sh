@@ -332,8 +332,30 @@ else
                            s|\${begin_time}|'$BEG3'|g; s|\${end_time}|'$END3'|g; s|\${sql_exclude_keywords}||g")
                 hitA=$(MQ "$SQL_A"); hitA="${hitA:-x}"
                 # B) 剥掉 schema_name 守卫 = 等价 v2.0.1
-                SQL_B=$(printf '%s' "$SQL_A" | sed "s|(schema_name IS NULL OR lower(schema_name)|lower(schema_name)|g")
-                hitB=$(MQ "$SQL_B"); hitB="${hitB:-x}"
+                # 必须把守卫的整体括号一起消费掉：( ... ) → ...
+                # 只换前缀会吃掉开头的 "(" 却留下配对的 ")" → 括号不平衡
+                # （24/24 → 22/24），mysql 直接语法错，B 版恒 FAIL 变成假红。
+                # 用 sed -E 而不是 perl，避免引入额外依赖。
+                SQL_B=$(printf '%s' "$SQL_A" \
+                    | sed -E "s/\(schema_name IS NULL OR (lower\(schema_name\)[^)]*\))\)/\1/g")
+                # 自检：剥完必须没有守卫残留，且括号平衡 —— 否则断言本身不可信
+                if printf '%s' "$SQL_B" | grep -q 'schema_name IS NULL'; then
+                    fail "A2.poor.R1.nodb" "剥守卫后无残留" "仍有 schema_name IS NULL" "剥守卫正则失效"
+                    SQL_B=""
+                fi
+                if [ -n "$SQL_B" ]; then
+                    _po=$(printf '%s' "$SQL_B" | tr -cd '(' | wc -c)
+                    _pc=$(printf '%s' "$SQL_B" | tr -cd ')' | wc -c)
+                    if [ "$_po" != "$_pc" ]; then
+                        fail "A2.poor.R1.nodb" "剥守卫后括号平衡" "$_po/$_pc" "括号不平衡，SQL 必失败"
+                        SQL_B=""
+                    fi
+                fi
+                if [ -n "$SQL_B" ]; then
+                    hitB=$(MQ "$SQL_B"); hitB="${hitB:-x}"
+                else
+                    hitB="x"
+                fi
                 echo "INFO 窄窗口 [$BEG3, $END3] 有守卫=$hitA 无守卫=$hitB"
                 if [ "$hitA" = "x" ] || [ "$hitB" = "x" ]; then
                     fail "A2.poor.R1.nodb" "两条 SQL 均可执行" "有守卫=$hitA 无守卫=$hitB" "SQL 执行失败"
