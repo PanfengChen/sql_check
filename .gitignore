@@ -10,3 +10,6 @@ env_vars
 
 # 回归套件用的配置模板（与 env_vars 同结构，凭据为空）
 !env_vars.template
+
+# e2e 夹具建出的运行时日志/JSON
+sqlcheck_e2e*
