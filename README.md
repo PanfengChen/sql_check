@@ -256,6 +256,23 @@ sql_check/
 
 ## 变更记录
 
+### v2.0.2（`schema_name IS NULL` 假阴性）
+
+真库实测确认：TiDB 的 `cluster_statements_summary(_history)` 中 **`schema_name` 确实会为 NULL**
+（测试实例上 619 行 history 里有 606 行是 NULL），典型来源是**不带默认库名连接**发出的语句：
+
+- `mysql -e "..."` 不带库名、运维脚本
+- 跨库 DDL（`create table` / `create user` / `grant`）
+- `select @@var` / `show databases` / `select 1` 等无表语句
+
+规则 1–5 的 10 处 `lower(schema_name) NOT IN (...)` 与之求值成 NULL，`WHERE NULL` 为假 →
+**这些语句整条被丢弃**，于是带长 SQL 的运维脚本/动态拼接语句可能永远查不出来。
+
+修法同 v2.0.1 的 `table_names`：`(schema_name IS NULL OR lower(schema_name) NOT IN (...))`，共 10 处。
+
+> 影响面比 `table_names` 窄：应用连接池几乎都带默认库（`schema_name` 非 NULL），
+> 主要是运维路径。但这是**静默丢弃**，不修就没有任何提示。
+
 ### v2.0.1（真实环境测试发现的两处规则缺陷）
 
 在 TiDB v8.5.7 上用夹具逐条验证 v2.0 时发现，两处**规则 SQL 层面的假阳性/假阴性**

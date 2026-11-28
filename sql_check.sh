@@ -783,7 +783,7 @@ generate_json() {
     cat > "$json_file" <<JSONEOF
 {
   "tool": "sql_check",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "scan_time": "$(date '+%Y-%m-%d %H:%M:%S')",
   "target_host": "${HOST}:${PORT}",
   "time_range": "${begin_time} ~ ${end_time}",
