@@ -5,7 +5,28 @@
 # dry-run 只打印前 200 字符，靠输出里找残留会漏掉后半段。
 set -uo pipefail
 
-PKG="$(cd "${1:?需要包目录}" && pwd)"
+# 参数校验必须在任何 cp 之前完成。
+# 曾经写成 PKG="$(cd "${1:?需要包目录}" && pwd)" —— 但没有 set -e，
+# ${1:?} 只让命令替换失败，脚本继续跑，PKG 为空，
+# 后面 cp -a "$PKG"/. 就变成 cp -a /.（复制整个根分区）。
+if [ $# -lt 1 ] || [ -z "$1" ]; then
+    echo "用法: bash run_regress.sh <包目录>" >&2
+    echo "  例: bash run_regress.sh \"\$PWD\"        # 在包目录内执行" >&2
+    echo "  例: bash run_regress.sh /opt/sql_check  # 指定包目录" >&2
+    exit 2
+fi
+if [ ! -d "$1" ]; then
+    echo "错误: '$1' 不是目录" >&2
+    exit 2
+fi
+PKG="$(cd "$1" && pwd)"
+
+# 兜底保险：包目录必须是根之外的真实目录，且含 sql_check.sh。
+# 即使前面的校验被改坏，也不会再 cp -a /. 整个根分区。
+if [ "$PKG" = "/" ] || [ -z "$PKG" ] || [ ! -f "$PKG/sql_check.sh" ]; then
+    echo "错误: 包目录无效（'$PKG' 不是含 sql_check.sh 的目录），拒绝继续" >&2
+    exit 2
+fi
 TMP="$(mktemp -d)"; BIN="$(mktemp -d)"; LOGD="$(mktemp -d)"
 trap 'rm -rf "$TMP" "$BIN" "$LOGD"' EXIT
 cp -a "$PKG"/. "$TMP"
