@@ -267,17 +267,23 @@ fi
 #   以【不带默认库】的连接执行 4050B SQL → summary 表 schema_name=NULL。
 #   v2.0.1（无 schema_name NULL 保护）：该行被 lower(schema_name) NOT IN (...) 吞掉 → 规则1 不含它
 #   v2.0.2（已保护）：能命中
-#   判别方式：把带库那条（A2.poor.R1）与带库+纯字面量分开计数不可靠，
-#   改用唯一标记：执行一条【schema=NULL 且 query_sample_text 含唯一标记】的超长 SQL，
-#   然后直接查【sql_check 实际下发的规则1 SQL 结果】——但 sql_check 只给聚合数。
-#   所以这里用【增量法】：先记录当前规则1计数，再只造这一条 nodb 流量，刷新后门计数是否 +1。
-#   注意：干净测试实例上，前置计数应可先清零窗口或已知基数。为稳健，用 begin_time 限定本子用例前的时间点。
+#
+#   判别方式：直查法（不用增量法）。
+#   增量法（before/after 计数差）被实测证伪：规则 1 数的是 count(distinct digest)，
+#   而 nodb SQL 归一化后是 `select ? as x`——若窗口里已有同形状 digest，新行不增加计数；
+#   再叠加 summary→history 轮转，同一 digest 可能在两张表各出现一次。真库两轮复跑
+#   出现 2→3 PASS / 3→3 FAIL 的不可复现结果（gw 实测）。
+#
+#   直查法：执行后直接用【窄时间窗口 + 该用户】跑规则 1 的两版 SQL——
+#     A) 当前包渲染出的规则 1（含 schema_name 守卫）→ 必须 >=1
+#     B) 同一 SQL 剥掉 schema_name 守卫（等价 v2.0.1）→ 必须 = 0
+#   同一行、同一窗口、只差一个谓词，不依赖任何基数或增量。
 # ============================================================================
 echo "=== A2.poor.R1.nodb schema_name NULL 子用例 ==="
 if [ "${MAX_SQL_LEN:-0}" -lt 4001 ]; then
     skip "A2.poor.R1.nodb" "max_sql_length=$MAX_SQL_LEN <4001，超长 SQL 会被截断"
 else
-    # 唯一标记超长 SQL（4050B，字面量，不带表名 → table_names=NULL ；且不以库连接 → schema_name=NULL）
+    # 唯一标记超长 SQL（4050B，字面量，不带表名 → table_names=NULL；不以库连接 → schema_name=NULL）
     TAG="nodbmarker$$"
     base2="SELECT '${TAG}_"; suf2="' AS x"
     padn2=$((4050 - ${#base2} - ${#suf2}))
@@ -287,33 +293,72 @@ else
     if [ "$LEN2" -lt 4001 ] || [ "$LEN2" -gt 4096 ]; then
         fail "A2.poor.R1.nodb.fixture" "4001..4096" "$LEN2" "长度自检失败"
     else
-        # 【增量法】记录执行前规则1计数（用 U_RUN 扫，默认窗口）
-        before=$(poor_result "$(run_user "$U_RUN" "'sqlcheck_e2e_clean'")" 1); before="${before:-0}"
         # 不带库执行（关键：mysql 不带 db 参数）
         T_NODB=$(MQ "select date_format(now(), '%Y-%m-%d %H:%i:%s')")
         mysql -h "$HOST" -P "$PORT" -u "$U_RUN" --password="$U_RUN_PW" -e "$NODB_SQL" >/dev/null 2>&1 || true
-        echo "INFO nodb 4050B(tag=$TAG) 执行 @ $T_NODB，等待刷新(35s)... 前置规则1计数=$before"
+        echo "INFO nodb 4050B(tag=$TAG) 执行 @ $T_NODB，等待刷新(35s)..."
         sleep 35
-        # 确认这条确实以 schema_name=NULL 落库（直接查）
-        nul=$(MQ "select count(*) from information_schema.cluster_statements_summary_history where query_sample_text like '%${TAG}%' and schema_name is null")
+
+        # 前置门：确认这条确实以 schema_name=NULL 落库。
+        # summary 与 history 都要查——刚执行的行可能还在 summary，还没轮转进 history。
+        nul=$(MQ "select
+                    (select count(*) from information_schema.cluster_statements_summary
+                       where query_sample_text like '%${TAG}%' and schema_name is null)
+                  + (select count(*) from information_schema.cluster_statements_summary_history
+                       where query_sample_text like '%${TAG}%' and schema_name is null)")
         echo "INFO 唯一标记行 schema_name IS NULL 计数=$nul"
-        after=$(poor_result "$(run_user "$U_RUN" "'sqlcheck_e2e_clean'")" 1); after="${after:-0}"
-        delta=$((after - before))
-        if [ "${nul:-0}" -ge 1 ] 2>/dev/null; then
-            if [ "$delta" -ge 1 ] 2>/dev/null; then
-                pass "A2.poor.R1.nodb" "增量>=1(schema=NULL被计入)" "before=$before after=$after delta=$delta"
-            else
-                # 前置门成立但 delta=0 = 真阴性（修复失效），是真 FAIL，不是 SKIP
-                fail "A2.poor.R1.nodb" "增量>=1" "delta=$delta" "schema=NULL 行已落库但规则1未计入→修复失效"
-            fi
+
+        if [ "${nul:-0}" -lt 1 ] 2>/dev/null; then
+            skip "A2.poor.R1.nodb" "夹具没落成 NULL schema（TAG 行 schema_name 非 NULL 或未刷新），测不了；非 FAIL"
         else
-            # 前置门 nul=0 = 夹具没落成 NULL schema，测不了 → SKIP（非 FAIL）
-            skip "A2.poor.R1.nodb" "夹具没落成 NULL schema（TAG 行 schema_name 非 NULL 或未刷新），测不了；非 FAIL。人工核: count(query_sample_text like '%$TAG%' and schema_name is null)"
+            # 窄窗口：T-1s ~ T+40s。summary_begin_time 是刷新周期的起点（≤ 执行时刻），
+            # 严格 > 比较所以要往前留 1 秒；上限 40s 覆盖 refresh_interval=30 + 抖动。
+            BEG3=$(MQ "select date_format(date_sub('$T_NODB', interval 1 second), '%Y-%m-%d %H:%i:%s')")
+            END3=$(MQ "select date_format(date_add('$T_NODB', interval 40 second), '%Y-%m-%d %H:%i:%s')")
+            # 规则 1 的 SQL 从被测包现取 —— 断言的是「实际下发的 SQL」，不是脚本里另写一份
+            # （另写一份的话 rules.list 改了脚本不会跟着红，断言就失去意义）。
+            # 注意：不能 awk -F'|' 取 $3 —— 规则 SQL 正文自带 `|`（正则交替），会被截断成
+            # 前 500 字节。这里只剥前两个 `|` 分隔的前缀。不是目标规则则输出空，后续 fail。
+            R1_SQL=$(grep -F '单条SQL长度大于' "$PKG/rules.list" | sed -n '1s/^[^|]*|[^|]*|//p')
+            if [ -z "$R1_SQL" ]; then
+                fail "A2.poor.R1.nodb" "能从 rules.list 取到规则1" "<空>"
+            elif [ "$(printf '%s' "$R1_SQL" | wc -c)" -lt 1000 ]; then
+                # 防御性自检：真规则 SQL > 1900 字节，短了说明提取被截断。
+                fail "A2.poor.R1.nodb" "规则1 SQL 完整提取" "$(printf '%s' "$R1_SQL" | wc -c)字节" "提取被截断"
+            else
+                # A) 当前版本（含守卫）
+                SQL_A=$(printf '%s' "$R1_SQL" \
+                    | sed "s|\${user_list}|'$U_RUN'|g; s|\${sql_text_length}|4000|g; \
+                           s|\${begin_time}|'$BEG3'|g; s|\${end_time}|'$END3'|g; s|\${sql_exclude_keywords}||g")
+                hitA=$(MQ "$SQL_A"); hitA="${hitA:-x}"
+                # B) 剥掉 schema_name 守卫 = 等价 v2.0.1
+                SQL_B=$(printf '%s' "$SQL_A" | sed "s|(schema_name IS NULL OR lower(schema_name)|lower(schema_name)|g")
+                hitB=$(MQ "$SQL_B"); hitB="${hitB:-x}"
+                echo "INFO 窄窗口 [$BEG3, $END3] 有守卫=$hitA 无守卫=$hitB"
+                if [ "$hitA" = "x" ] || [ "$hitB" = "x" ]; then
+                    fail "A2.poor.R1.nodb" "两条 SQL 均可执行" "有守卫=$hitA 无守卫=$hitB" "SQL 执行失败"
+                elif [ "$hitA" -ge 1 ] 2>/dev/null && [ "$hitB" -eq 0 ] 2>/dev/null; then
+                    pass "A2.poor.R1.nodb" "有守卫>=1且无守卫=0" "有守卫=$hitA 无守卫=$hitB"
+                elif [ "$hitA" -ge 1 ] 2>/dev/null && [ "$hitB" -ge 1 ] 2>/dev/null; then
+                    # 两版都命中 = 该行 schema 非 NULL，夹具没造出 NULL schema → 无判别力
+                    skip "A2.poor.R1.nodb" "剥守卫版也=$hitB（该行 schema 非 NULL，夹具未造出 NULL schema），无判别力"
+                else
+                    fail "A2.poor.R1.nodb" "有守卫>=1且无守卫=0" "有守卫=$hitA 无守卫=$hitB" \
+                         "有守卫版都没命中→schema_name 修复失效或规则未收录该行"
+                fi
+            fi
         fi
     fi
 fi
 
 
+# ============================================================================
+# A8 时间窗口生效 —— 判别性两条一起（缺一无效）：
+#   ① 默认窗口（近2天）规则1 命中 >=1   ← 复用 A2.poor.R1 的 P1_HIT
+#   ② begin/end 排除该执行 -> 规则1 = 0  ← 临时改 env_vars 窗口为 [T_EXEC+60s, T_EXEC+120s]
+#   只断言②=0 无效（规则没命中时天然0）；必须两条一起才证明窗口真生效。
+# ============================================================================
+echo "=== A8 时间窗口生效（判别性）==="
 if [ -z "$P1_HIT" ] || [ "${P1_HIT:-0}" -lt 1 ] 2>/dev/null; then
     skip "A8" "前置 ① 未成立（A2.poor.R1 未命中，规则1=0），无法证明窗口生效；A8 依赖 ①≥1 且 ②=0 两条一起"
 elif [ -z "$T_EXEC" ]; then
